@@ -1,0 +1,232 @@
+//
+// Author  : Sylvain Deguire (VA2OPS)
+// Date    : November 2026
+// Purpose : QtChattervox main window. Drives `chattervox bridge` over a
+//           JSON-lines protocol and renders each chat room / DM as a TAB.
+//           View menu: Dark/Light palette, font size, custom text/bg colors
+//           (persisted via QSettings).
+//
+
+#pragma once
+
+#include <QMainWindow>
+#include <QByteArray>
+#include <QVariantMap>
+#include <QJsonObject>
+#include <QMap>
+#include <QList>
+#include <QSet>
+#include <QColor>
+#include <QDateTime>
+
+class QTabWidget;
+class KissTnc;
+class MeshEngine;
+namespace mesh25 { class Keystore; }
+class QTextEdit;
+class QLineEdit;
+class QPushButton;
+class QLabel;
+class QActionGroup;
+class QListWidget;
+class QTreeWidget;
+class QTreeWidgetItem;
+class QTimer;
+class QAction;
+class QDialog;
+class QTcpSocket;
+class MailWindow;
+class NetMapWindow;
+
+class MainWindow : public QMainWindow
+{
+    Q_OBJECT
+
+public:
+    // kissDevice: "kiss://host:port" or a serial path. Empty -> MESH25_KISS env
+    // (default Direwolf TCP). Set by the mode def's chain args.
+    explicit MainWindow(const QString &kissDevice = QString(), int baud = 9600,
+                        QWidget *parent = nullptr);
+
+protected:
+    void closeEvent(QCloseEvent *event) override;   // clean shutdown
+
+private slots:
+    void onEngineEvent(const QString &type, const QVariantMap &data);   // engine -> GUI
+    void sendCurrent();
+    void promptJoinRoom();
+    void promptNewDm();
+    void onTabChanged(int index);
+    void onTabCloseRequested(int index);
+    // View menu
+    void setThemeDark();
+    void setThemeLight();
+    void increaseFont();
+    void decreaseFont();
+    void chooseTextColor();
+    void chooseBgColor();
+    void resetColors();
+    void setRoomColor();
+    void clearRoomColor();
+    void clearCurrentRoom();   // wipe the visible messages in the active room
+    // Beacons
+    void toggleBeacon(bool on);
+    void setBeaconInterval();
+    void setBeaconText();
+    void beaconNow();                 // send a single beacon right now
+    void toggleBeaconAtStart(bool on);// beacon once automatically on startup
+    void onRosterActivated();
+    void ageRoster();
+    void openMailbox();
+    void composeMail();
+    void requestParkedMail();         // ask a mailbox host for mail held for us
+    void toggleParkHost(bool on);     // act as a mailbox host for other stations
+    void openParkBox();               // open the Mail window's Park folder
+    void openKeys();                  // key management: identity + known station keys
+    void openPathfinder();
+    void openNetworkMap();
+    void openHelp();                  // bilingual usage guide
+    void openAbout();                 // bilingual about + ChatterVox credit
+    void sendMesh(bool urgent = false);
+
+private:
+    // One rendered line of a conversation, kept so a theme/size change can
+    // re-render the whole transcript with the new colors.
+    struct Msg {
+        QString who, text, meta;
+        bool mine = false;
+        bool system = false;
+    };
+    // The active colour palette (preset + any custom overrides applied).
+    struct Theme {
+        QString winBg, panelBg, text, meta, sys, nameMine, nameOther,
+                border, inputBg, tabBg, tabText, tabSelBg, btnBg, btnHover;
+    };
+
+    void handleEvent(const QString &type, const QJsonObject &o);
+    void initBackend();              // create keystore + TNC + engine
+    void sendCmd(const QJsonObject &cmd) { if (m_engine) engineCommand(cmd); }
+    void engineCommand(const QJsonObject &cmd);
+    void joinRoom(const QString &code);
+    QTextEdit *ensureTab(const QString &key, const QString &display, bool closable);
+    void appendMessage(const QString &channelKey, const QString &who,
+                       const QString &text, const QString &meta, bool mine);
+    void appendSystem(const QString &channelKey, const QString &text);
+    void markUnread(const QString &channelKey);
+    QString activeChannelKey() const;
+    QString roomDisplay(const QString &code) const;
+    void setStatus(const QString &text, const QString &color);
+    static QString verifyBadge(const QString &verification);
+
+    // Theming / settings
+    void setupMenu();
+    void openDmTo(const QString &callsign); // open/focus a DM tab
+    void upsertStation(const QString &callsign, const QString &comment,
+                       const QString &grid, const QStringList &neighbors);
+    void markHeard(const QString &call);   // any direct contact → roster/map
+    void refreshRoster();                   // redraw list (labels + ages)
+    void startBeaconIfEnabled();            // send start to bridge if enabled
+    QString myGrid() const;                 // operator grid from user.json
+    void pushNetMap();                      // feed the network map from m_stations
+    MailWindow *mailbox();                  // lazily create the mail window
+    Theme currentTheme() const;             // preset + overrides
+    QString companionStyle() const;         // themed stylesheet for the Mail window
+    void applyThemeToCompanions();          // push the current theme to the Mail window
+    void showDocWindow(const QString &title, const QString &html);  // themed rich-text popup
+    QString msgHtml(const Msg &m, const Theme &t) const;
+    void applyTheme();                      // stylesheet + re-render all tabs
+    void applyTabColors();                  // per-room tab text colour
+    void renderChannel(const QString &key); // rebuild one tab from history
+    void loadSettings();
+    void saveSettings();
+    void saveHistory();                     // persist chat transcripts to disk
+    void loadHistory();                     // restore transcripts + tabs on launch
+    void scheduleHistorySave();             // debounced save after new messages
+    QString historyPath() const;
+    int  uiSize() const;                    // derived sizes from m_fontSize
+    int  metaSize() const;
+    int  sysSize() const;
+
+    // In-process engine stack (no external bridge process).
+    mesh25::Keystore *m_ks     = nullptr;
+    KissTnc          *m_tnc    = nullptr;
+    MeshEngine       *m_engine = nullptr;
+    QString           m_kissDevice;          // "kiss://host:port" or a serial path
+    int               m_baud = 9600;
+    int               m_ssid = 0;
+    QTimer     *m_historySaveTimer = nullptr;   // debounce transcript saves
+
+    QLabel      *m_status  = nullptr;
+    QLabel      *m_gpsLabel = nullptr;      // live position / source indicator
+    void         updateGpsLabel();
+    QTabWidget  *m_tabs    = nullptr;
+    QLineEdit   *m_input   = nullptr;
+    QPushButton *m_send    = nullptr;
+
+    QMap<QString, QTextEdit*>  m_logs;        // channel key -> log widget
+    QMap<QString, QString>     m_display;     // channel key -> plain tab label
+    QMap<QString, QString>     m_roomLabels;  // on-air code -> friendly label
+    QMap<QString, QList<Msg>>  m_history;     // channel key -> messages (for re-render)
+    QMap<QString, QColor>      m_roomColors;  // channel key -> tab accent (e.g. EMERG red)
+    QSet<QString>              m_defaultCodes;
+
+    // View preferences (persisted)
+    QString m_themeName = "Dark";   // "Dark" | "Light"
+    int     m_fontSize  = 15;        // message body px
+    QColor  m_customText;            // invalid = use palette default
+    QColor  m_customBg;              // invalid = use palette default
+    QActionGroup *m_themeGroup = nullptr;
+
+    QString      m_lastStatusColor = "#4ade80";
+    QString      m_me;
+
+    // Stations-on-Air roster (beacon-driven) — a reachability TREE: direct
+    // neighbours at the top, stations reachable *through* them nested under.
+    struct Station { QString comment; QString grid; QStringList neighbors; QDateTime lastHeard; };
+    QTreeWidget *m_roster = nullptr;
+    QMap<QString, Station> m_stations;   // callsign -> last beacon
+    QMap<QString, QSet<QString>> m_pathReach;  // relay -> targets discovered via Pathfinder
+    QMap<QString, QString>       m_meshPending; // mesh-id -> dest, awaiting delivery ack
+    QSet<QString> m_expanded;            // top-level callsigns currently expanded
+    QTimer      *m_ageTimer = nullptr;   // refreshes "Xm ago" + expiry
+
+    // Beacon settings (persisted)
+    bool     m_beaconEnabled = false;
+    bool     m_beaconUsedGps = false;    // did the active beacon start with a GPS fix?
+    int      m_beaconInterval = 15;      // minutes
+    QString  m_beaconText = "QRV";
+    bool     m_beaconAtStart = false;    // fire one beacon when the mode comes up
+    QAction *m_beaconToggleAction = nullptr;
+    QAction *m_beaconAtStartAction = nullptr;
+    bool     m_ready = false;
+
+    MailWindow *m_mail = nullptr;
+
+    // Mail parking (store-and-forward). We can host mail for others, and we get
+    // notified when a host is holding mail for us.
+    bool     m_parkHostEnabled = false;      // are we acting as a mailbox host?
+    QAction *m_parkHostAction = nullptr;
+    QAction *m_requestParkAction = nullptr;
+    QString  m_lastParkHost;                 // most recent station announcing mail for us
+    // Keys window = key management (identity + known station keys).
+    QDialog      *m_keysWin  = nullptr;
+    class QTableWidget *m_keysTable = nullptr;
+    class QLabel *m_keysMe  = nullptr;
+    void populateKeys(const QJsonObject &o);
+
+    // Pathfinder (relay discovery). Non-null only while the dialog is open.
+    QDialog     *m_pathDialog = nullptr;
+    QListWidget *m_pathList   = nullptr;
+    QString      m_pathTarget;
+
+    NetMapWindow *m_netmap = nullptr;
+
+    // Live GPS from gpsd (localhost:2947) → precise beacon position for a
+    // mobile station. Falls back to user.json grid when there's no fix.
+    QTcpSocket *m_gpsd      = nullptr;
+    QByteArray  m_gpsdBuf;
+    double      m_gpsLat    = 0, m_gpsLon = 0;
+    QDateTime   m_gpsFixTime;                 // when we last got a TPV fix
+    void        connectGpsd();
+    bool        gpsFixFresh() const;          // have a fix < 2 min old
+};

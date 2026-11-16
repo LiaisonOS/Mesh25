@@ -1,0 +1,551 @@
+//
+// Author  : Sylvain Deguire (VA2OPS)
+// Date    : November 2026
+// Purpose : QtChattervox mailbox implementation.
+//
+
+#include "MailWindow.h"
+
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QListWidget>
+#include <QTextEdit>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QLabel>
+#include <QLineEdit>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QDateTime>
+#include <QRegularExpression>
+#include <QMessageBox>
+#include <QTimer>
+#include <QRandomGenerator>
+#include <QColor>
+
+static const int kSubjectMax = 60;
+static const int kBodyMax     = 500;
+
+MailWindow::MailWindow(const QString &myCall, QWidget *parent)
+    : QDialog(parent)
+    , m_myCall(myCall)
+{
+    setWindowTitle("Mesh25 — Mailbox");
+    resize(640, 460);
+    setWindowFlags(Qt::Window);        // plain window type (clears QDialog's
+                                       // dialog hint that WMs keep above parent)
+    setWindowModality(Qt::NonModal);
+
+    // Top-level window → no longer inherits the main window's stylesheet, so
+    // re-apply the green button look here.
+    setStyleSheet(
+        "QPushButton { background: #1f8f4a; border: none; padding: 6px 12px; color: #fff; }"
+        "QPushButton:hover { background: #27a85a; }"
+        "QPushButton:disabled { background: #555; color: #999; }");
+
+    QVBoxLayout *root = new QVBoxLayout(this);
+
+    // Folder + action toolbar
+    QHBoxLayout *bar = new QHBoxLayout();
+    m_inboxBtn = new QPushButton("Inbox", this);
+    m_sentBtn  = new QPushButton("Sent", this);
+    m_parkBtn  = new QPushButton("📦 Park", this);
+    m_parkBtn->setToolTip("Mail you're holding for other stations until they pick it up");
+    m_inboxBtn->setCheckable(true); m_sentBtn->setCheckable(true); m_parkBtn->setCheckable(true);
+    m_inboxBtn->setChecked(true);
+    QPushButton *composeBtn = new QPushButton("Compose…", this);
+    m_replyBtn = new QPushButton("Reply", this);
+    m_retryBtn = new QPushButton("Retry", this);
+    m_delBtn   = new QPushButton("Delete", this);
+    m_replyBtn->setEnabled(false); m_retryBtn->setEnabled(false); m_delBtn->setEnabled(false);
+    m_retryBtn->setToolTip("Re-send this message (same id) — for Sent items with no ACK yet");
+    bar->addWidget(m_inboxBtn);
+    bar->addWidget(m_sentBtn);
+    bar->addWidget(m_parkBtn);
+    bar->addStretch(1);
+    bar->addWidget(composeBtn);
+    bar->addWidget(m_replyBtn);
+    bar->addWidget(m_retryBtn);
+    bar->addWidget(m_delBtn);
+    root->addLayout(bar);
+
+    // List (top) + reader (bottom)
+    m_list = new QListWidget(this);
+    m_reader = new QTextEdit(this);
+    m_reader->setReadOnly(true);
+    root->addWidget(m_list, 2);
+    root->addWidget(m_reader, 3);
+
+    connect(m_inboxBtn,  &QPushButton::clicked, this, &MailWindow::showInbox);
+    connect(m_sentBtn,   &QPushButton::clicked, this, &MailWindow::showSent);
+    connect(m_parkBtn,   &QPushButton::clicked, this, &MailWindow::showPark);
+    connect(composeBtn,  &QPushButton::clicked, this, &MailWindow::onCompose);
+    connect(m_replyBtn,  &QPushButton::clicked, this, &MailWindow::onReply);
+    connect(m_retryBtn,  &QPushButton::clicked, this, &MailWindow::onRetry);
+    connect(m_delBtn,    &QPushButton::clicked, this, &MailWindow::onDelete);
+    connect(m_list, &QListWidget::currentRowChanged, this, &MailWindow::onSelectionChanged);
+
+    // Auto-retry: every minute, re-send pending (un-acked) Sent items that are
+    // due, up to kMaxAttempts. Stops as soon as an ACK arrives.
+    m_retryTimer = new QTimer(this);
+    m_retryTimer->setInterval(60 * 1000);
+    connect(m_retryTimer, &QTimer::timeout, this, &MailWindow::retryTick);
+    m_retryTimer->start();
+
+    load();
+    refresh();
+}
+
+QString MailWindow::newId() const
+{
+    // Short, airtime-cheap, collision-resistant enough for a local net.
+    quint32 r = QRandomGenerator::global()->generate();
+    return QString::number(r, 36).right(5).rightJustified(5, '0');
+}
+
+void MailWindow::transmit(Mail &m)
+{
+    emit sendRequested(m.peer, m.id, m.subject, m.body, m.mesh, m.via, m.parkHost);
+    m.attempts += 1;
+    m.lastAttempt = QDateTime::currentMSecsSinceEpoch();
+}
+
+QString MailWindow::dataPath() const
+{
+    return QDir::homePath() + "/.local/share/liaisonos/qtchattervox/mail.json";
+}
+
+void MailWindow::load()
+{
+    QFile f(dataPath());
+    if (!f.open(QIODevice::ReadOnly)) return;
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    f.close();
+    auto readArr = [](const QJsonArray &a) {
+        QVector<Mail> v;
+        for (const QJsonValue &jv : a) {
+            const QJsonObject m = jv.toObject();
+            Mail x;
+            x.peer = m.value("peer").toString();
+            x.id = m.value("id").toString();
+            x.subject = m.value("subject").toString();
+            x.body = m.value("body").toString();
+            x.verification = m.value("verification").toString();
+            x.ts = (qint64) m.value("ts").toDouble();
+            x.read = m.value("read").toBool(true);
+            x.acked = m.value("acked").toBool(false);
+            x.attempts = m.value("attempts").toInt(0);
+            x.lastAttempt = (qint64) m.value("lastAttempt").toDouble();
+            x.mesh = m.value("mesh").toBool(false);
+            x.via = m.value("via").toString();
+            x.parkHost = m.value("parkHost").toString();
+            v.append(x);
+        }
+        return v;
+    };
+    m_inbox = readArr(o.value("inbox").toArray());
+    m_sent  = readArr(o.value("sent").toArray());
+}
+
+void MailWindow::save()
+{
+    QDir().mkpath(QFileInfo(dataPath()).absolutePath());
+    auto toArr = [](const QVector<Mail> &v) {
+        QJsonArray a;
+        for (const Mail &x : v) {
+            QJsonObject m;
+            m.insert("peer", x.peer);
+            m.insert("id", x.id);
+            m.insert("subject", x.subject);
+            m.insert("body", x.body);
+            m.insert("verification", x.verification);
+            m.insert("ts", (double) x.ts);
+            m.insert("read", x.read);
+            m.insert("acked", x.acked);
+            m.insert("attempts", x.attempts);
+            m.insert("lastAttempt", (double) x.lastAttempt);
+            m.insert("mesh", x.mesh);
+            m.insert("via", x.via);
+            m.insert("parkHost", x.parkHost);
+            a.append(m);
+        }
+        return a;
+    };
+    QJsonObject o;
+    o.insert("inbox", toArr(m_inbox));
+    o.insert("sent", toArr(m_sent));
+    QFile f(dataPath());
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+        f.close();
+    }
+}
+
+int MailWindow::unreadCount() const
+{
+    int n = 0;
+    for (const Mail &m : m_inbox) if (!m.read) ++n;
+    return n;
+}
+
+void MailWindow::addIncoming(const QString &from, const QString &subject, const QString &body,
+                             const QString &verification, qint64 ts, const QString &parkedVia)
+{
+    Mail x;
+    x.peer = from; x.subject = subject; x.body = body;
+    x.verification = verification; x.ts = ts ? ts : QDateTime::currentMSecsSinceEpoch();
+    x.via = parkedVia;   // inbox: the mailbox host it came through (if any)
+    x.read = false;
+    m_inbox.prepend(x);
+    save();
+    if (m_folder == FInbox) refresh();
+    emit unreadChanged(unreadCount());
+}
+
+void MailWindow::markAcked(const QString &id)
+{
+    for (Mail &m : m_sent) {
+        if (m.id == id && !m.acked) {
+            m.acked = true;
+            save();
+            if (m_folder == FSent) refresh();
+            return;
+        }
+    }
+}
+
+void MailWindow::retryTick()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    bool changed = false;
+    for (Mail &m : m_sent) {
+        if (m.acked || m.attempts <= 0 || m.attempts >= kMaxAttempts) continue;
+        if (now - m.lastAttempt >= (qint64) kRetrySecs * 1000) {
+            transmit(m);
+            changed = true;
+        }
+    }
+    if (changed) { save(); if (m_folder == FSent) refresh(); }
+}
+
+void MailWindow::onRetry()
+{
+    if (m_folder != FSent) return;
+    const int row = m_list->currentRow();
+    if (row < 0 || row >= m_sent.size()) return;
+    Mail &m = m_sent[row];
+    if (m.acked) return;
+    transmit(m);
+    save();
+    refresh();
+    m_list->setCurrentRow(row);
+}
+
+void MailWindow::showInbox() { m_folder = FInbox; m_inboxBtn->setChecked(true); m_sentBtn->setChecked(false); m_parkBtn->setChecked(false); refresh(); }
+void MailWindow::showSent()  { m_folder = FSent;  m_inboxBtn->setChecked(false); m_sentBtn->setChecked(true);  m_parkBtn->setChecked(false); refresh(); }
+void MailWindow::showPark()  { m_folder = FPark;  m_inboxBtn->setChecked(false); m_sentBtn->setChecked(false); m_parkBtn->setChecked(true);  refresh(); }
+void MailWindow::showParkFolder() { showPark(); }
+
+void MailWindow::refresh()
+{
+    m_list->clear();
+    const QVector<Mail> &v = folder();
+    for (const Mail &m : v) {
+        const QString when = QDateTime::fromMSecsSinceEpoch(m.ts).toString("dd MMM HH:mm");
+        const QString who = m_folder == FSent ? ("to " + m.peer)
+                          : m_folder == FPark ? QString("%1 → %2").arg(m.from, m.peer)
+                          : m.peer;
+        QString label = QString("%1   %2   —   %3")
+                            .arg(who, when, m.subject.isEmpty() ? "(no subject)" : m.subject);
+        QListWidgetItem *it = new QListWidgetItem(label, m_list);
+        if (m_folder == FInbox && !m.read) {
+            QFont f = it->font(); f.setBold(true); it->setFont(f);
+        }
+        if (m_folder == FPark) {
+            const qint64 mins = m.ts ? (QDateTime::currentMSecsSinceEpoch() - m.ts) / 60000 : 0;
+            it->setText(label + (mins < 60 ? QString("   ⏳ held %1 min").arg(mins)
+                                           : QString("   ⏳ held %1h %2m").arg(mins / 60).arg(mins % 60)));
+            it->setForeground(QColor("#6cb6ff"));
+        }
+        if (m_folder == FSent) {
+            const QString route = !m.parkHost.isEmpty() ? QString("  📦 at %1").arg(m.parkHost)
+                                : m.mesh ? (m.via.isEmpty() ? "  ⇄ mesh"
+                                                            : QString("  ⇄ via %1").arg(m.via))
+                                : QString();
+            if (m.acked) {
+                it->setText(label + route + (m.parkHost.isEmpty() ? "   ✓ delivered"
+                                                                  : "   ✓ picked up"));
+                it->setForeground(QColor("#4ade80"));
+            } else {
+                const QString pend = m.parkHost.isEmpty() ? "   ⏳ pending" : "   ⏳ awaiting pickup";
+                it->setText(label + route + pend
+                            + (m.attempts > 1 ? QString(" (sent %1×)").arg(m.attempts) : QString()));
+                it->setForeground(QColor("#e0a33a"));
+            }
+        }
+    }
+    m_reader->clear();
+    m_replyBtn->setEnabled(false);
+    m_retryBtn->setEnabled(false);
+    m_delBtn->setEnabled(false);
+    m_inboxBtn->setText(unreadCount() > 0 ? QString("Inbox (%1)").arg(unreadCount()) : "Inbox");
+    m_parkBtn->setText(m_park.isEmpty() ? "📦 Park" : QString("📦 Park (%1)").arg(m_park.size()));
+}
+
+void MailWindow::onSelectionChanged()
+{
+    const int row = m_list->currentRow();
+    QVector<Mail> &v = folder();
+    if (row < 0 || row >= v.size()) {
+        m_reader->clear();
+        m_replyBtn->setEnabled(false);
+        m_retryBtn->setEnabled(false);
+        m_delBtn->setEnabled(false);
+        return;
+    }
+    Mail &m = v[row];
+    const QString when = QDateTime::fromMSecsSinceEpoch(m.ts).toString("ddd dd MMM yyyy HH:mm");
+    const QString who = m_folder == FSent ? ("To: " + m.peer)
+                      : m_folder == FPark ? QString("From: %1   →   For: %2").arg(m.from, m.peer)
+                      : ("From: " + m.peer);
+    QString vnote;
+    if (m_folder == FInbox) {
+        if (m.verification == "Valid") vnote = "  ✓ verified";
+        else if (m.verification == "Invalid") vnote = "  ✗ bad signature";
+        else if (m.verification == "KeyNotFound") vnote = "  ? unknown key";
+        if (!m.via.isEmpty()) vnote += QString("  📦 parked via %1").arg(m.via);
+    } else if (m_folder == FPark) {
+        vnote = "  🏦 held here until the recipient picks it up";
+    } else if (!m.parkHost.isEmpty()) {
+        vnote = m.acked ? QString("  ✓ picked up from %1").arg(m.parkHost)
+                        : QString("  📦 held at %1 — awaiting pickup (sent %2×)").arg(m.parkHost).arg(m.attempts);
+    } else {
+        vnote = m.acked ? "  ✓ delivered"
+                        : QString("  ⏳ pending — no ACK yet (sent %1×)").arg(m.attempts);
+    }
+    m_reader->setHtml(QString(
+        "<div style='color:#888;'>%1&nbsp;&nbsp;%2%3</div>"
+        "<div style='font-weight:bold; margin:4px 0;'>%4</div>"
+        "<hr><div style='white-space:pre-wrap;'>%5</div>")
+        .arg(who.toHtmlEscaped(), when, vnote.toHtmlEscaped(),
+             (m.subject.isEmpty() ? "(no subject)" : m.subject).toHtmlEscaped(),
+             m.body.toHtmlEscaped()));
+    // In the Park folder the "Reply" button becomes "Send now" (force-deliver).
+    if (m_folder == FPark) {
+        m_replyBtn->setText("Send now");
+        m_replyBtn->setToolTip("Transmit this held message to its recipient now");
+        m_replyBtn->setEnabled(true);
+    } else {
+        m_replyBtn->setText("Reply");
+        m_replyBtn->setToolTip(QString());
+        m_replyBtn->setEnabled(m_folder == FInbox);
+    }
+    m_retryBtn->setEnabled(m_folder == FSent && !m.acked);
+    m_delBtn->setEnabled(true);
+    m_delBtn->setText(m_folder == FPark ? "Drop" : "Delete");
+    if (m_folder == FInbox && !m.read) {
+        m.read = true;
+        save();
+        QFont f = m_list->item(row)->font(); f.setBold(false); m_list->item(row)->setFont(f);
+        m_inboxBtn->setText(unreadCount() > 0 ? QString("Inbox (%1)").arg(unreadCount()) : "Inbox");
+        emit unreadChanged(unreadCount());
+    }
+}
+
+void MailWindow::onReply()
+{
+    const int row = m_list->currentRow();
+    // In the Park folder this button is "Send now" — force-deliver the held item.
+    if (m_folder == FPark) {
+        if (row >= 0 && row < m_park.size()) emit sendHeldRequested(m_park[row].id);
+        return;
+    }
+    if (m_folder != FInbox || row < 0 || row >= m_inbox.size()) return;
+    const Mail &m = m_inbox[row];
+    QString subj = m.subject;
+    if (!subj.startsWith("Re:", Qt::CaseInsensitive)) subj = "Re: " + subj;
+    openCompose(m.peer);
+    // openCompose builds a fresh dialog; pre-filling the subject is handled there
+    // via the `to` only, so set subject through a second path:
+    // (kept simple: user edits subject in the compose dialog)
+    Q_UNUSED(subj);
+}
+
+void MailWindow::onDelete()
+{
+    const int row = m_list->currentRow();
+    QVector<Mail> &v = folder();
+    if (row < 0 || row >= v.size()) return;
+    if (m_folder == FPark) {
+        // Held for others — drop it from the host store (engine handles it).
+        emit purgeRequested(v[row].id);
+        return;   // the engine will reply with the updated Park list
+    }
+    v.remove(row);
+    save();
+    refresh();
+}
+
+void MailWindow::setParkItems(const QJsonArray &items)
+{
+    m_park.clear();
+    for (const QJsonValue &jv : items) {
+        const QJsonObject o = jv.toObject();
+        Mail x;
+        x.id      = o.value("id").toString();
+        x.from    = o.value("from").toString();   // original sender
+        x.peer    = o.value("to").toString();     // recipient we're holding for
+        x.subject = o.value("subject").toString();
+        x.body    = o.value("body").toString();
+        x.ts      = (qint64) o.value("ts").toDouble();
+        m_park.append(x);
+    }
+    if (m_folder == FPark) refresh();
+    else m_parkBtn->setText(m_park.isEmpty() ? "📦 Park" : QString("📦 Park (%1)").arg(m_park.size()));
+}
+
+void MailWindow::onCompose() { openCompose(QString()); }
+
+void MailWindow::openCompose(const QString &to)
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle("Compose mail");
+    dlg.resize(460, 360);
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+
+    QFormLayout *form = new QFormLayout();
+    QLineEdit *toEdit = new QLineEdit(to, &dlg);
+    toEdit->setPlaceholderText("Callsign, e.g. VA2GWM or VA2GWM-7");
+    QLineEdit *subjEdit = new QLineEdit(&dlg);
+    subjEdit->setMaxLength(kSubjectMax);
+    form->addRow("To:", toEdit);
+    form->addRow("Subject:", subjEdit);
+    lay->addLayout(form);
+
+    QPlainTextEdit *bodyEdit = new QPlainTextEdit(&dlg);
+    bodyEdit->setPlaceholderText("Message (max 500 characters — packet is slow)…");
+    lay->addWidget(bodyEdit, 1);
+    QLabel *counter = new QLabel(QString("0 / %1").arg(kBodyMax), &dlg);
+    counter->setAlignment(Qt::AlignRight);
+    counter->setStyleSheet("color:#888; font-size:11px;");
+    lay->addWidget(counter);
+
+    // Route choice: mesh reaches stations up to 2 hops away (default on);
+    // uncheck for a direct single-frame send to a station we hear directly.
+    QCheckBox *meshCheck = new QCheckBox("Relay via mesh (reach stations up to 2 hops away)", &dlg);
+    meshCheck->setChecked(true);
+    lay->addWidget(meshCheck);
+
+    // Pinned relay: when you heard the recipient's beacon but your own RF to it
+    // is too weak, force the mail through a better-placed station you trust.
+    QFormLayout *relayForm = new QFormLayout();
+    QComboBox *relayCombo = new QComboBox(&dlg);
+    relayCombo->setEditable(true);   // pick a heard station OR type any callsign
+    relayCombo->addItem("Auto — let the mesh pick the best relay", QString());
+    for (const QString &call : m_relayStations)
+        if (!call.isEmpty() && call != to.toUpper())   // can't relay through the recipient
+            relayCombo->addItem(QString("Through %1").arg(call), call);
+    relayCombo->lineEdit()->setPlaceholderText("Auto, or type a relay callsign");
+    relayCombo->setToolTip("Pin a relay you trust, even one you haven't heard — "
+                           "type its callsign (e.g. VA2BBB).");
+    relayForm->addRow("Relay:", relayCombo);
+
+    // Mail parking (store-and-forward): leave the message at a reliable station
+    // everyone knows, for the recipient to pick up later. Overrides mesh/relay.
+    QLineEdit *parkEdit = new QLineEdit(&dlg);
+    parkEdit->setPlaceholderText("(optional) callsign of a mailbox station, e.g. VA2RELAY");
+    parkEdit->setToolTip("Leave this message at a reliable \"mailbox\" station. The "
+                         "recipient gets notified and picks it up when next on air.\n"
+                         "If set, this overrides the mesh/relay choice above.");
+    relayForm->addRow("Park at:", parkEdit);
+    lay->addLayout(relayForm);
+    // The relay choice only applies when going via the mesh AND not parking.
+    auto syncRouteEnable = [meshCheck, relayCombo, parkEdit]() {
+        const bool parking = !parkEdit->text().trimmed().isEmpty();
+        relayCombo->setEnabled(meshCheck->isChecked() && !parking);
+        meshCheck->setEnabled(!parking);
+    };
+    connect(meshCheck, &QCheckBox::toggled, &dlg, [syncRouteEnable](bool){ syncRouteEnable(); });
+    connect(parkEdit, &QLineEdit::textChanged, &dlg, [syncRouteEnable](const QString&){ syncRouteEnable(); });
+
+    connect(bodyEdit, &QPlainTextEdit::textChanged, &dlg, [bodyEdit, counter]() {
+        QString t = bodyEdit->toPlainText();
+        if (t.length() > kBodyMax) {
+            t.truncate(kBodyMax);
+            const int pos = qMin(bodyEdit->textCursor().position(), t.length());
+            bodyEdit->blockSignals(true);
+            bodyEdit->setPlainText(t);
+            QTextCursor c = bodyEdit->textCursor(); c.setPosition(pos); bodyEdit->setTextCursor(c);
+            bodyEdit->blockSignals(false);
+        }
+        counter->setText(QString("%1 / %2").arg(bodyEdit->toPlainText().length()).arg(kBodyMax));
+    });
+
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Cancel, &dlg);
+    QPushButton *sendBtn = bb->addButton("Send", QDialogButtonBox::AcceptRole);
+    lay->addWidget(bb);
+    // Label the button for the action: "Park" whenever a Park-at station is set
+    // (including your own call = self-park, which files it locally with no TX);
+    // plain "Send" for a normal/mesh send.
+    auto syncSendLabel = [sendBtn, parkEdit]() {
+        sendBtn->setText(parkEdit->text().trimmed().isEmpty() ? "Send" : "Park");
+    };
+    connect(parkEdit, &QLineEdit::textChanged, &dlg, [syncSendLabel](const QString&){ syncSendLabel(); });
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(sendBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString t = toEdit->text().trimmed().toUpper();
+        static const QRegularExpression re("^[A-Z0-9]{1,6}(-([0-9]|1[0-5]))?$");
+        if (!re.match(t).hasMatch()) {
+            QMessageBox::warning(&dlg, "Mail", "Enter a valid callsign, e.g. VA2GWM or VA2GWM-7.");
+            return;
+        }
+        const QString subj = subjEdit->text().trimmed();
+        const QString body = bodyEdit->toPlainText();
+        if (body.isEmpty()) {
+            QMessageBox::warning(&dlg, "Mail", "The message body is empty.");
+            return;
+        }
+        Mail m;
+        m.peer = t; m.id = newId(); m.subject = subj; m.body = body;
+        m.ts = QDateTime::currentMSecsSinceEpoch(); m.read = true;
+        m.acked = false; m.attempts = 0; m.lastAttempt = 0;
+        const QString park = parkEdit->text().trimmed().toUpper();
+        if (!park.isEmpty() && !re.match(park).hasMatch()) {
+            QMessageBox::warning(&dlg, "Mail", "Park-at station must be a valid callsign, e.g. VA2RELAY.");
+            return;
+        }
+        if (!park.isEmpty()) {
+            // Store-and-forward: leave it at the mailbox host (overrides mesh).
+            m.parkHost = park;
+            m.mesh = false;
+            m.via.clear();
+        } else {
+            m.mesh = meshCheck->isChecked();
+            m.via.clear();
+            if (m.mesh) {
+                m.via = relayCombo->currentData().toString();   // picked from the list
+                if (m.via.isEmpty()) {
+                    // Typed free-form — accept only if it's a valid callsign (so the
+                    // "Auto …" descriptive text isn't mistaken for a relay).
+                    const QString typed = relayCombo->currentText().trimmed().toUpper();
+                    if (re.match(typed).hasMatch()) m.via = typed;
+                }
+            }
+        }
+        transmit(m);                 // sends + attempts=1
+        m_sent.prepend(m);
+        save();
+        showSent();                  // switch to Sent so they see it go pending
+        dlg.accept();
+    });
+
+    dlg.exec();
+}

@@ -1,0 +1,29 @@
+# Build output (out-of-source build dir lives beside the repo as ../Mesh25-build)
+/build/
+*.o
+*.obj
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+Makefile
+Makefile.*
+.qmake.stash
+*.pro.user*
+
+# Compiled binaries
+/Mesh25
+/mesh25
+
+# Local test binaries produced by test/build-*.sh
+/test/*_test
+/test/codec_test
+/test/transport_test
+/test/engine_loop_test
+/test/*.o
+/test/moc_*
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
