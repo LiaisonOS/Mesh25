@@ -97,7 +97,17 @@ private:
     // ================= state =================
     KissTnc           *m_tnc = nullptr;
     mesh25::Keystore  *m_ks  = nullptr;
+    // IDENTITY — two distinct notions, deliberately separate:
+    //   m_call  base callsign, no SSID. The SIGNING identity: one Ed25519 key
+    //           per callsign, shared by all of that operator's stations, so a
+    //           base and a mobile under one call verify against one key.
+    //   m_addr  full AX.25 address (call, or call-SSID). The ROUTING identity:
+    //           mesh origin/dest/path, loop prevention, parking and delivery
+    //           all compare on this, so VA2OPS-1 (base, 24/7) and VA2OPS-2
+    //           (mobile) are different stations to the mesh — which is normal
+    //           amateur practice and MUST work.
     QString  m_call;                 // base callsign, upper
+    QString  m_addr;                 // base callsign + SSID, upper
     int      m_ssid = 0;
     bool     m_signDefault = false;
 

@@ -69,6 +69,85 @@ round-trips, control-char payloads, corrupt-frame safety. **All passing.**
 ./test/build-test.sh      # needs g++, libssl-dev, zlib1g-dev
 ```
 
+## Environment variables
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `MESH25_KISS` | TNC transport — `kiss://host:port` or a serial path. `--kiss` (set by the mode def) wins over it. | `kiss://localhost:8001` (Direwolf) |
+| `MESH25_TILES` | Override offline-basemap discovery: read `.mbtiles` from THIS directory only. Point it at an empty dir to exercise the "no maps installed" path without touching the real tilesets. | the discovery list, starting at `~/.local/share/emcomm-tools/mbtileserver/tilesets` |
+
+## Offline map tilesets
+
+Mesh25 reads the SAME `.mbtiles` tilesets as the rest of LiaisonOS, directly via
+Qt's SQLite driver — no `mbtileserver`, no QtWebEngine, no internet. They are
+installed by `et-firstboot` or `et-tile-downloader` (Flask, port 5056) into
+`~/.local/share/emcomm-tools/mbtileserver/tilesets`, often as **symlinks** into
+`/etc/skel` or a USB `tilesets/` dir.
+
+The 🗂 **Tiles** button lists the shared catalog from
+`/opt/emcomm-tools/conf/tiles.json` — the same labels and sizes the downloader
+shows — marking what is installed, letting you pin one tileset instead of the
+automatic best-coverage choice, and handing off to the downloader for more.
+Mesh25 deliberately does NOT implement downloading: the catalog, the
+Cloudflare → SourceForge failover and the symlink seeding all live in those apps.
+
+## Station identity — callsign vs SSID
+
+The **callsign** identifies the operator and holds the single Ed25519 signing
+key. The **SSID** identifies *this station*. One operator legitimately runs
+several at once — a base on air 24/7 and a mobile that appears on the road — and
+the mesh treats them as separate stations while verifying both against the one
+key.
+
+Set it in the app: **Station ▸ SSID (this station)…** (0–15, persisted). It takes
+effect immediately: `myAddr()` is the AX.25 source on every frame, so no restart
+is needed. Precedence is the app setting, then `MESH25_SSID` / `--ssid` for
+automation, then a dash in the `user.json` callsign. `user.json` itself keeps the
+plain callsign, because Winlink, the logger and APRS all read that field.
+
+Routing (mesh origin/dest/path, loop prevention, parking, delivery, message ids,
+beacon phase, the parked-mail file) compares the full address. Signing and the
+keystore always use the base callsign. `test/build-loop.sh ssid` is the
+regression: one callsign, two stations, relayed through the base.
+
+## Scripted drills (DEV builds only)
+
+**Excluded from production builds at the build level.** `./build.sh` produces a
+production binary with no drill code compiled or linked (verified by the build
+script itself); `./build.sh --drill` produces the dev build with the facility.
+A production binary contains no ScenarioRunner, no key bindings, no typing code.
+
+Mesh25 (dev build) can execute a **scripted scenario** itself: a JSON file of cues, each
+addressed to a station and gated on an engine event that station actually
+observed. Every station in a drill runs the same file and executes only its own
+cues, so the net paces itself off real traffic.
+
+It **cannot compose text**: `ScenarioRunner` hands each cue's action verbatim to
+`MeshEngine::command()`. If an expected event never arrives the station HALTS and
+says so — it never invents traffic to fill silence. A per-station TX rate limit
+is enforced, and an abort phrase heard on the air stops every station that copies
+it.
+
+| key | action |
+|---|---|
+| `Shift+Ctrl+L` | Load scenario… |
+| `Shift+Ctrl+R` | Roll (start / cue) |
+| `Shift+Ctrl+S` | Stop scenario |
+
+A cue strip appears under the status line once a scenario is loaded:
+
+```
+DRILL · ARMED · 9 cues for VA2GWM · Shift+Ctrl+R to roll
+DRILL · scene 3 · s3c4 · waiting for rx from VA2GWM (142s)
+DRILL · scene 3 · SENT s3c4
+```
+
+`demo/scenario-weather.json` is a worked example (a weather net with a relay
+through a base, and mail held in a parking mailbox for an off-air station).
+
+Engine-level validation with no radios: `test/build-loop.sh` runs ten loopback
+modes including `ssid` (one callsign, two stations, relayed through the base).
+
 ## Roadmap (slices)
 1. **Codec + Ed25519** — ✅ done + validated.
 2. **Keystore** — ✅ done + validated (line-based store, sign-by-callsign, trust).

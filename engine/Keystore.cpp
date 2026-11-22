@@ -26,9 +26,14 @@ std::string Keystore::normalize(const std::string &callsign)
 
 void Keystore::load()
 {
+    loadFrom(m_path);
+}
+
+void Keystore::loadFrom(const std::string &file)
+{
     m_keys.clear();
     m_myPublic.clear();
-    std::ifstream f(m_path);
+    std::ifstream f(file);
     if (!f) return;
     std::string line;
     while (std::getline(f, line)) {
@@ -52,14 +57,30 @@ void Keystore::load()
 
 void Keystore::save() const
 {
-    std::ofstream f(m_path, std::ios::trunc);
-    if (!f) throw std::runtime_error("Keystore: cannot write " + m_path);
+    if (!saveToFile(m_path))
+        throw std::runtime_error("Keystore: cannot write " + m_path);
+}
+
+bool Keystore::saveToFile(const std::string &file) const
+{
+    std::ofstream f(file, std::ios::trunc);
+    if (!f) return false;
     f << "# Mesh25 keystore — CALLSIGN PUBHEX PRIVHEX|- TRUST(V|S)\n";
     for (const auto &kv : m_keys)
         for (const Entry &e : kv.second)
             f << kv.first << ' ' << e.publicHex << ' '
               << (e.privateHex.empty() ? "-" : e.privateHex) << ' '
               << (e.verified ? 'V' : 'S') << '\n';
+    return (bool) f;
+}
+
+bool Keystore::importFrom(const std::string &file)
+{
+    std::ifstream probe(file);
+    if (!probe) return false;                 // can't read the source
+    loadFrom(file);                           // adopt its contents (identity + peers)
+    if (!m_path.empty()) save();              // persist to our own location
+    return true;
 }
 
 KeyPair Keystore::generateIdentity(const std::string &callsign)

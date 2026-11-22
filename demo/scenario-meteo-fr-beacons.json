@@ -1,0 +1,295 @@
+{
+  "version": 4,
+  "title": "Jasette sur CQ, pis le salon WX - El Nino",
+  "author": "Sylvain Deguire (VA2OPS)",
+  "notes": [
+    "Video 1 en francais (quebecois). Meme structure que la version anglaise:",
+    "deux stations jasent sur CQ; VA2GWM ouvre ensuite le salon WX et les deux",
+    "autres basculent d'elles-memes. Comms directes - pas de mesh.",
+    "Chaque ligne est ecrite ici mot pour mot et TAPEE a l'ecran avant envoi.",
+    "Avant la prise: VA2OPS-2 et VE2GWM sur l'onglet CQ.",
+    "Before the take: periodic beacon and 'Beacon on startup' OFF on every station, and restart Mesh25 on VA2OPS-1 so its map starts empty.",
+    "ROLL VA2OPS-2 once (Shift+Ctrl+R). Each station beacons right before its first transmission, so the VA2OPS-1 map fills VA2OPS-2, VE2GWM, VA2GWM."
+  ],
+  "room": "WX",
+  "abort_phrase": "STOP NET",
+  "limits": {
+    "max_tx_per_station_per_minute": 4,
+    "cue_timeout_seconds": 180
+  },
+  "cast": [
+    {
+      "station": "VA2OPS-2",
+      "role": "Ouvre la jasette sur CQ - ROLL THIS ONE"
+    },
+    {
+      "station": "VE2GWM",
+      "role": "Jase sur CQ, repond ensuite dans WX"
+    },
+    {
+      "station": "VA2GWM",
+      "role": "Entend la jasette finir, ouvre WX"
+    }
+  ],
+  "scenes": [
+    {
+      "scene": 1,
+      "name": "Jasette sur CQ",
+      "cues": [
+        {
+          "id": "b01",
+          "station": "VA2OPS-2",
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          },
+          "note": "ROLL THIS ONE. Beacon first - first dot on the VA2OPS-1 map."
+        },
+        {
+          "id": "q01",
+          "station": "VA2OPS-2",
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "VE2GWM es-tu là? J'ai enfin ajusté l'antenne mobile cet après-midi."
+          }
+        },
+        {
+          "id": "b02",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "antenne mobile"
+          },
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          },
+          "note": "Comes on air: beacon right before this station's first transmission."
+        },
+        {
+          "id": "q02",
+          "station": "VE2GWM",
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "Chu icitte! Pas pire. T'as fini avec quoi comme SWR?"
+          }
+        },
+        {
+          "id": "q03",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "SWR"
+          },
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "Flat à 1.2 sur toute la bande. Pas pire pour un montage sur le coffre du char."
+          }
+        },
+        {
+          "id": "q04",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "coffre du char"
+          },
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "Dur à battre. À part de ça, la bande est pas mal tranquille à soir."
+          }
+        }
+      ]
+    },
+    {
+      "scene": 2,
+      "name": "VA2GWM ouvre le salon WX",
+      "cues": [
+        {
+          "id": "b03",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "tranquille à soir"
+          },
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          },
+          "note": "Comes on air: beacon right before this station's first transmission."
+        },
+        {
+          "id": "c01",
+          "station": "VA2GWM",
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Y'a quelqu'un? J'viens de lire les prévisions saisonnières, El Nino est de retour cet hiver."
+          },
+          "note": "Tombe dans WX pendant que les deux autres sont sur CQ - le focus d'onglet les ramene tout seul."
+        },
+        {
+          "id": "c02",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "El Nino est de retour"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "J'ai vu ça aussi. Ça expliquerait le début doux, on a presque pas de neige icitte."
+          }
+        },
+        {
+          "id": "c03",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "presque pas de neige"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Pareil chez nous. De la pluie fin novembre, c'est pas normal."
+          }
+        },
+        {
+          "id": "c04",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "fin novembre"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Pattern classique d'El Nino. Plus doux en général, mais watch out pour la grosse neige mouillée."
+          }
+        },
+        {
+          "id": "c05",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "grosse neige mouillée"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Bon pour les antennes au moins, pas mal moins de verglas jusqu'à date."
+          }
+        },
+        {
+          "id": "c06",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "verglas"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Mets-en, ma dipôle a passé novembre d'une pièce pour une fois."
+          }
+        },
+        {
+          "id": "c07",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "dipôle a passé"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Ha! On devrait noter nos lectures locales tout l'hiver pis comparer au printemps."
+          }
+        },
+        {
+          "id": "c08",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "comparer au printemps"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Chu partant. Max, min pis précipitations, à la même heure chaque soir."
+          }
+        },
+        {
+          "id": "c09",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "même heure chaque soir"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Moi aussi, pis j'vais suivre la hauteur de la neige, ça en dit plus que les totaux."
+          }
+        },
+        {
+          "id": "c10",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "hauteur de la neige"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Parfait. Même room la semaine prochaine. 73"
+          }
+        },
+        {
+          "id": "c11",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "semaine prochaine"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "73 de VA2OPS-2, bonne soirée tout le monde."
+          }
+        },
+        {
+          "id": "c12",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "bonne soirée"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "73 vous deux, à la semaine prochaine!"
+          }
+        }
+      ]
+    }
+  ]
+}

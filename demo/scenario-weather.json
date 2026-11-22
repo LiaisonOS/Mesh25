@@ -1,0 +1,269 @@
+{
+  "version": 6,
+  "title": "CQ ragchew, then the WX room - El Nino chat",
+  "author": "Sylvain Deguire (VA2OPS)",
+  "notes": [
+    "Video 1. Two stations ragchew in CQ; VA2GWM then opens the WX room and",
+    "both stations switch over (the drill tab-focus does that on its own) and",
+    "the El Nino chat runs in WX. Direct comms only - no mesh.",
+    "Every line is written here verbatim and is TYPED on screen before",
+    "sending. Each station answers only once it has HEARD the previous line.",
+    "Before the take: put VA2OPS-2 and VE2GWM on the CQ tab.",
+    "Before the take: periodic beacon and 'Beacon on startup' OFF on every station, and restart Mesh25 on VA2OPS-1 so its map starts empty.",
+    "ROLL VA2OPS-2 once (Shift+Ctrl+R). Beacon the stations by hand first (Ctrl+B) in the order you want them on the map."
+  ],
+  "room": "WX",
+  "abort_phrase": "STOP NET",
+  "limits": {
+    "max_tx_per_station_per_minute": 4,
+    "cue_timeout_seconds": 180
+  },
+  "cast": [
+    {
+      "station": "VA2OPS-2",
+      "role": "Opens the CQ ragchew - ROLL THIS ONE"
+    },
+    {
+      "station": "VE2GWM",
+      "role": "Ragchews in CQ, then answers in WX"
+    },
+    {
+      "station": "VA2GWM",
+      "role": "Hears the CQ chat die down, opens WX"
+    }
+  ],
+  "scenes": [
+    {
+      "scene": 1,
+      "name": "Ragchew in CQ",
+      "cues": [
+        {
+          "id": "q01",
+          "station": "VA2OPS-2",
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "VE2GWM you around? Finally got the mobile antenna tuned this afternoon."
+          }
+        },
+        {
+          "id": "q02",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "mobile antenna tuned"
+          },
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "I am here. Nice work! What did you end up with for SWR?"
+          }
+        },
+        {
+          "id": "q03",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "SWR"
+          },
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "Flat at 1.2 across the band. Happy with that for a trunk mount."
+          }
+        },
+        {
+          "id": "q04",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "trunk mount"
+          },
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "Hard to beat. Pretty quiet band tonight otherwise."
+          }
+        }
+      ]
+    },
+    {
+      "scene": 2,
+      "name": "VA2GWM opens the WX room",
+      "cues": [
+        {
+          "id": "c01",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "quiet band tonight"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Anyone around? Just read the seasonal outlook, El Nino is back this winter."
+          },
+          "note": "Lands in WX while the other two sit on CQ - the drill tab-focus pulls them over on its own."
+        },
+        {
+          "id": "c02",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "El Nino is back"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Saw that too. Would explain the mild start, barely any snow here yet."
+          }
+        },
+        {
+          "id": "c03",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "barely any snow"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Same on my side. Rain in late November, that is not normal for us."
+          }
+        },
+        {
+          "id": "c04",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "late November"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Classic El Nino pattern. Milder overall, but watch for the big wet storms."
+          }
+        },
+        {
+          "id": "c05",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "big wet storms"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Good for the antennas at least, way less ice loading so far."
+          }
+        },
+        {
+          "id": "c06",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "ice loading"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "True, my dipole made it through November in one piece for once."
+          }
+        },
+        {
+          "id": "c07",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "dipole made it"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Ha! We should log our local readings this winter and compare in the spring."
+          }
+        },
+        {
+          "id": "c08",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "compare in the spring"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Count me in. Daily high, low and precip, same time every evening."
+          }
+        },
+        {
+          "id": "c09",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "same time every evening"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Me too, and I will track snow depth, it tells more than the totals."
+          }
+        },
+        {
+          "id": "c10",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "snow depth"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "Perfect. Same room next week then. 73 for tonight!"
+          }
+        },
+        {
+          "id": "c11",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "73 for tonight"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "73 de VA2OPS-2, good night all."
+          }
+        },
+        {
+          "id": "c12",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2OPS-2",
+            "contains": "good night all"
+          },
+          "action": {
+            "type": "tx",
+            "to": "WX",
+            "text": "73 both, see you next week!"
+          }
+        }
+      ]
+    }
+  ]
+}

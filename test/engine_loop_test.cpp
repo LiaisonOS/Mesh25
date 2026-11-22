@@ -46,13 +46,25 @@ int main(int argc, char **argv)
     printf("\n Mesh25 engine loopback — mode: %s  (chain A<->B<->C)\n", qPrintable(mode));
     printf(" ---------------------------------------------------------\n");
 
-    struct S { QString name, call; int port; };
-    const QList<S> stations = { {"A","VA2AAA",9201}, {"B","VA2BBB",9202}, {"C","VA2CCC",9203} };
+    struct S { QString name, call; int ssid; int port; };
+    // Default chain A<->B<->C with three distinct callsigns.
+    QList<S> stations = { {"A","VA2AAA",0,9201}, {"B","VA2BBB",0,9202}, {"C","VA2CCC",0,9203} };
     QMap<QString, QStringList> nbr = { {"A",{"B"}}, {"B",{"A","C"}}, {"C",{"B"}} };
 
+    // "ssid" mode: ONE operator running TWO stations (a base on air 24/7 and a
+    // mobile), plus a far station. The mobile can only reach the far station
+    // through its own base. This is ordinary amateur practice and it is the
+    // case that breaks if routing compares base callsigns instead of addresses.
+    if (mode == "ssid") {
+        stations = { {"BASE","VA2OPS",1,9201}, {"MOBI","VA2OPS",2,9202}, {"FAR","VA2GWM",0,9203} };
+        nbr = { {"BASE",{"MOBI","FAR"}}, {"MOBI",{"BASE"}}, {"FAR",{"BASE"}} };
+    }
+
     // Clean any parked state from a previous run.
-    for (const S &s : stations)
-        QFile::remove(QDir::homePath() + "/.local/share/liaisonos/mesh25/parked-" + s.call + ".txt");
+    for (const S &s : stations) {
+        const QString addr = s.ssid ? QString("%1-%2").arg(s.call).arg(s.ssid) : s.call;
+        QFile::remove(QDir::homePath() + "/.local/share/liaisonos/mesh25/parked-" + addr + ".txt");
+    }
 
     // ---- RF hub: one listener per station, forward raw KISS bytes by adjacency.
     static QMap<QString, QTcpSocket *> live;
@@ -81,7 +93,7 @@ int main(int argc, char **argv)
         ks->generateIdentity(s.call.toStdString());
         auto *tnc = new KissTnc(&app);
         auto *eng = new MeshEngine(tnc, ks, &app);
-        eng->setIdentity(s.call);
+        eng->setIdentity(s.call, s.ssid);
         const QString name = s.name;
         QObject::connect(eng, &MeshEngine::engineEvent, &app,
                          [name, eng, mode](const QString &type, const QVariantMap &d) {
@@ -105,7 +117,20 @@ int main(int argc, char **argv)
     // ---- inject the scenario once links are up ----
     QTimer::singleShot(1500, &app, [mode, byName]() {
         printf("  --- injecting %s A -> C ---\n", qPrintable(mode));
-        if (mode == "mail" || mode == "via") {
+        if (mode == "ssid") {
+            // FAR -> the MOBILE, routed through the mobile's own BASE. The base
+            // and the mobile share the callsign VA2OPS; only the SSID tells
+            // them apart. The base must RELAY this, not swallow it.
+            byName("FAR")->command({ {"type","mesh"}, {"dest","VA2OPS-2"},
+                                     {"via","VA2OPS-1"}, {"text","mobile via base"} });
+            // Then mesh mail the other way: mobile -> far, through the base.
+            QTimer::singleShot(4000, byName("MOBI"), [byName]() {
+                byName("MOBI")->command({ {"type","mail"}, {"to","VA2GWM"}, {"id","ssidm1"},
+                                          {"subject","From the mobile"},
+                                          {"body","sent while mobile"},
+                                          {"mesh",true}, {"via","VA2OPS-1"} });
+            });
+        } else if (mode == "mail" || mode == "via") {
             QVariantMap c{ {"type","mail"}, {"to","VA2CCC"}, {"id","labm1"},
                            {"subject","Lab test"}, {"body","mail over mesh"}, {"mesh",true} };
             if (mode == "via") c["via"] = "VA2BBB";
@@ -158,7 +183,36 @@ int main(int argc, char **argv)
     // ---- verdict ----
     QTimer::singleShot(15000, &app, [mode, &app]() {
         printf(" ---------------------------------------------------------\n");
-        if (mode == "mail" || mode == "via") {
+        if (mode == "ssid") {
+            // The whole point: one callsign, two stations, told apart by SSID.
+            check(has("BASE","mesh-relayed"),
+                  "BASE relayed the frame (did NOT swallow it as its own)");
+            // A delivered mesh text surfaces as "mesh-msg" (text/origin/dest),
+            // not "rx" — rx is for plain chat/DM frames.
+            check(has("MOBI","mesh-msg",[](const QVariantMap&d){
+                      return d.value("text").toString()=="mobile via base"
+                             && d.value("dest").toString()=="VA2OPS-2"
+                             && d.value("origin").toString()=="VA2GWM"; }),
+                  "MOBILE received the mesh message addressed to VA2OPS-2");
+            check(!has("BASE","mesh-msg",[](const QVariantMap&d){
+                      return d.value("text").toString()=="mobile via base"; }),
+                  "BASE did not deliver VA2OPS-2's mesh message to itself");
+            check(!has("BASE","rx",[](const QVariantMap&d){
+                      return d.value("message").toString()=="mobile via base"
+                             && d.value("kind").toString()=="dm"; }),
+                  "BASE did not treat VA2OPS-2 traffic as its own DM");
+            check(has("FAR","mail",[](const QVariantMap&d){
+                      return d.value("from").toString()=="VA2OPS-2"; }),
+                  "FAR filed mail whose origin kept the SSID (VA2OPS-2)");
+            check(has("MOBI","mail-ack",[](const QVariantMap&d){
+                      return d.value("id").toString()=="ssidm1"; }),
+                  "MOBILE got the ack back through its base");
+            // Signing is per OPERATOR: base and mobile share the VA2OPS key, so
+            // the far station must not see an invalid signature from either.
+            check(!has("FAR","rx",[](const QVariantMap&d){
+                      return d.value("verification").toString()=="Invalid"; }),
+                  "no invalid signatures across SSIDs (one key per callsign)");
+        } else if (mode == "mail" || mode == "via") {
             check(has("A","mail-sent",[](const QVariantMap&d){return !d.value("via").toString().isEmpty();}),
                   "A sent mail via mesh");
             if (mode == "via")

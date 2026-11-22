@@ -14,6 +14,7 @@
 #include <QVariantMap>
 #include <QJsonObject>
 #include <QMap>
+#include <QHash>
 #include <QList>
 #include <QSet>
 #include <QColor>
@@ -27,6 +28,9 @@ class QTextEdit;
 class QLineEdit;
 class QPushButton;
 class QLabel;
+#ifdef MESH25_DRILL
+class ScenarioRunner;
+#endif
 class QActionGroup;
 class QListWidget;
 class QTreeWidget;
@@ -50,9 +54,27 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;   // clean shutdown
+    // Type-anywhere (a letter goes straight to the message field) and
+    // per-room Up/Down recall of sent messages, like a shell prompt.
+    bool eventFilter(QObject *obj, QEvent *ev) override;
 
 private slots:
     void onEngineEvent(const QString &type, const QVariantMap &data);   // engine -> GUI
+    // Scripted-scenario drill: load a script, roll it, stop it. The runner
+    // only ever sends lines written in the file (see ScenarioRunner).
+    void setStationSsid();            // Station ▸ SSID… (base 24/7 vs mobile)
+    void clearAllRooms();             // Shift+Ctrl+C: clear every room's view, no prompt
+    void fitRosterWidth();            // size the Stations-on-Air panel to its content
+#ifdef MESH25_DRILL
+    void drillLog(const QString &text);   // drill output, file only — never the UI
+    void performScripted(const QJsonObject &action);   // cue -> on-screen typing
+    int  noticeDelayMs() const;                        // per-station human reaction beat
+    void startTypingAfterPause();                      // reading pause, then keystrokes
+    void typeNextChar();                               // one keystroke of the animation
+    void loadScenario();
+    void rollScenario();
+    void stopScenario();
+#endif
     void sendCurrent();
     void promptJoinRoom();
     void promptNewDm();
@@ -157,9 +179,27 @@ private:
     QTimer     *m_historySaveTimer = nullptr;   // debounce transcript saves
 
     QLabel      *m_status  = nullptr;
+    QString      m_baseCall;                     // callsign without SSID (signing identity)
+    // Scripted-typing state: the cue's text is typed into the real input box,
+    // keystroke by keystroke, then sent through sendCurrent() — so a recording
+    // shows an operator typing, exactly like a hand on the keyboard in a film.
+#ifdef MESH25_DRILL
+    QTimer      *m_typeTimer = nullptr;
+    QString      m_typeText;                     // full line being "typed"
+    int          m_typePos   = 0;
+    ScenarioRunner *m_scenario      = nullptr;   // scripted drill runner
+#endif
     QLabel      *m_gpsLabel = nullptr;      // live position / source indicator
     void         updateGpsLabel();
     QTabWidget  *m_tabs    = nullptr;
+    // Sent-message recall, per room: newest last. m_recallPos is the index
+    // being shown (-1 = not recalling), m_recallDraft the text typed before
+    // the first Up, restored when Down walks past the newest entry.
+    QHash<QString, QStringList> m_sentHistory;
+    int          m_recallPos = -1;
+    QString      m_recallDraft;
+    void         recall(int step);
+    class QSplitter *m_split = nullptr;     // roster | tabs
     QLineEdit   *m_input   = nullptr;
     QPushButton *m_send    = nullptr;
 

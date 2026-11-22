@@ -84,6 +84,8 @@ void MeshEngine::setIdentity(const QString &callsign, int ssid)
 {
     m_call = baseOf(callsign);
     m_ssid = ssid;
+    // Routing address: what every mesh/park/delivery comparison uses.
+    m_addr = m_ssid ? QString("%1-%2").arg(m_call).arg(m_ssid) : m_call;
 }
 
 void MeshEngine::start()
@@ -100,7 +102,10 @@ void MeshEngine::start()
     m_refillTimer->start();
 
     loadParked();
-    emitEvent("ready", {{"callsign", m_call}, {"signing", m_signDefault}});
+    // callsign = signing identity (base). ssid/addr = this STATION. The GUI
+    // needs the addr to know what it is on the air, e.g. VA2OPS-2.
+    emitEvent("ready", {{"callsign", m_call}, {"ssid", m_ssid},
+                        {"addr", m_addr}, {"signing", m_signDefault}});
 }
 
 void MeshEngine::onTncOpened() { emitEvent("status", {{"state", "open"}}); startBeaconIfQueued(); }
@@ -119,7 +124,7 @@ int MeshEngine::ssidOf(const QString &call)
     const int dash = call.indexOf('-');
     return dash >= 0 ? call.mid(dash + 1).toInt() : 0;
 }
-QString MeshEngine::myAddr() const { return m_ssid ? QString("%1-%2").arg(m_call).arg(m_ssid) : m_call; }
+QString MeshEngine::myAddr() const { return m_addr; }
 bool MeshEngine::isMeAddr(const QString &dest) const { return baseOf(dest) == m_call && ssidOf(dest) == m_ssid; }
 QString MeshEngine::randId(const QString &prefix)
 { return prefix + QString::number(QRandomGenerator::global()->generate(), 36).right(6); }
@@ -159,7 +164,7 @@ void MeshEngine::pacedAttempt(PacedState *st)
 void MeshEngine::onFrame(const QString &source, const QString &dest,
                          const QStringList & /*path*/, const QByteArray &info)
 {
-    m_heard.insert(baseOf(source), now());
+    m_heard.insert(source.toUpper(), now());
     m_lastHeardTs = now();
 
     QString message;
@@ -169,11 +174,12 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
             std::vector<uint8_t>(info.begin(), info.end()));
         message = QString::fromStdString(pkt.message);
         if (!pkt.signature.empty()) {
-            const auto ver = m_ks ? m_ks->verify(source.toStdString(), pkt.message, pkt.signature)
+            const QString srcBase = baseOf(source);
+            const auto ver = m_ks ? m_ks->verify(srcBase.toStdString(), pkt.message, pkt.signature)
                                   : Keystore::Verification::KeyNotFound;
             verification = verName(ver);
             // A valid signature from an unverified (TOFU) key reads as "Seen".
-            if (ver == Keystore::Verification::Valid && m_ks && !m_ks->isVerified(source.toStdString()))
+            if (ver == Keystore::Verification::Valid && m_ks && !m_ks->isVerified(srcBase.toStdString()))
                 verification = "Seen";
             // We don't have this station's key yet → auto-fetch it (throttled).
             if (ver == Keystore::Verification::KeyNotFound)
@@ -267,7 +273,7 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         const QString qid = i1 >= 0 ? rest.left(i1) : QString();
         const QString target = (i1 >= 0 ? rest.mid(i1 + 1) : QString()).toUpper();
         int ageS = -1;
-        if (target == m_call) ageS = 0;
+        if (target == m_addr) ageS = 0;
         else if (m_heard.contains(target)) {
             const int a = (int)std::lround((now() - m_heard.value(target)) / 1000.0);
             if (a <= HEARD_WINDOW_S) ageS = a;
@@ -326,7 +332,7 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
     if (baseOf(toCall) == MAILBOX_ADDR && message.startsWith(PAVL_PREFIX)) {
         const QStringList list = message.mid(PAVL_PREFIX.size()).split(',', Qt::SkipEmptyParts);
         for (const QString &c : list)
-            if (c.trimmed().toUpper() == m_call) { emitEvent("park-waiting", {{"host", fromStr}}); break; }
+            if (c.trimmed().toUpper() == m_addr) { emitEvent("park-waiting", {{"host", fromStr}}); break; }
         return;
     }
     // Pickup request — addressed to us OR broadcast to MBOX ("anyone holding my
@@ -375,7 +381,7 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         if (!id.isEmpty()) rawSend(fromStr, MACK_PREFIX + id);
         if (!id.isEmpty() && m_seenMailIds.contains(id)) return;
         if (!id.isEmpty()) m_seenMailIds.insert(id);
-        emitEvent("mail", {{"from", origSender}, {"to", m_call}, {"id", id},
+        emitEvent("mail", {{"from", origSender}, {"to", m_addr}, {"id", id},
                   {"subject", subject}, {"body", body}, {"parkedVia", fromStr}});
         return;
     }
@@ -403,10 +409,10 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
             if (m_parkStore[i].id == id) {                 // held mail picked up → purge + receipt
                 const Parked e = m_parkStore.takeAt(i);
                 saveParked();
-                if (baseOf(e.from) == m_call)
+                if (e.from.toUpper() == m_addr)
                     // WE were the sender (self-parked): deliver the receipt
                     // locally — a TX to ourselves would never be heard.
-                    emitEvent("park-delivered", {{"host", m_call}, {"id", id}, {"to", e.to}});
+                    emitEvent("park-delivered", {{"host", m_addr}, {"id", id}, {"to", e.to}});
                 else
                     rawSend(e.from, PDLV_PREFIX + id + SEP + e.to);   // receipt to the sender
                 emitEvent("park-purged", {{"id", id}, {"to", e.to}, {"from", e.from}});
@@ -451,7 +457,7 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         if (m_seenMeshIds.contains(id)) return;
         noteMeshId(id);
 
-        if (dest == m_call) {                               // delivered to us
+        if (dest == m_addr) {                               // delivered to us
             if (inner.startsWith(MESH_ACK_PREFIX)) {
                 emitEvent("mesh-ack", {{"id", inner.mid(MESH_ACK_PREFIX.size())}, {"from", origin}});
                 return;
@@ -460,14 +466,14 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
                 const QStringList mp = inner.mid(MAIL_PREFIX.size()).split(SEP);
                 const QString mid = mp.value(0), subject = mp.value(1), body = mp.mid(2).join(SEP);
                 if (!mid.isEmpty()) {
-                    const QString ackId = randId(m_call + "-a");
+                    const QString ackId = randId(m_addr + "-a");
                     noteMeshId(ackId);
-                    sendPaced(origin, buildMesh(ackId, MESH_MAX_HOPS, prio, m_call, origin, QString(),
+                    sendPaced(origin, buildMesh(ackId, MESH_MAX_HOPS, prio, m_addr, origin, QString(),
                                                 MACK_PREFIX + mid), urgent);
                 }
                 if (!mid.isEmpty() && m_seenMailIds.contains(mid)) return;
                 if (!mid.isEmpty()) m_seenMailIds.insert(mid);
-                emitEvent("mail", {{"from", origin}, {"to", m_call}, {"id", mid},
+                emitEvent("mail", {{"from", origin}, {"to", m_addr}, {"id", mid},
                           {"subject", subject}, {"body", body}, {"via", "mesh"}});
                 return;
             }
@@ -477,19 +483,19 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
             }
             emitEvent("mesh-msg", {{"origin", origin}, {"dest", dest}, {"text", inner},
                       {"path", path}, {"via", fromStr}, {"verification", verification}});
-            const QString ackId = randId(m_call + "-a");
+            const QString ackId = randId(m_addr + "-a");
             noteMeshId(ackId);
-            sendPaced(origin, buildMesh(ackId, MESH_MAX_HOPS, prio, m_call, origin, QString(),
+            sendPaced(origin, buildMesh(ackId, MESH_MAX_HOPS, prio, m_addr, origin, QString(),
                                         MESH_ACK_PREFIX + id), urgent);
             return;
         }
 
         // relay
         const QStringList pathList = path.isEmpty() ? QStringList() : path.split(',');
-        if (ttl > 0 && origin != m_call && !pathList.contains(m_call)) {
+        if (ttl > 0 && origin != m_addr && !pathList.contains(m_addr)) {
             const int range = MESH_JITTER_MAX - MESH_JITTER_MIN;
             double jitter = MESH_JITTER_MIN + QRandomGenerator::global()->generateDouble() * range;
-            const qint64 destHeard = m_heard.value(baseOf(dest), 0);
+            const qint64 destHeard = m_heard.value(dest.toUpper(), 0);
             if (destHeard) {
                 const double ageS = (now() - destHeard) / 1000.0;
                 const double bias = std::max(0.0, 1.0 - ageS / HEARD_WINDOW_S);
@@ -503,7 +509,7 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
             connect(t, &QTimer::timeout, this, [this, id, ttl, prio, origin, dest, path, inner, urgent, t]{
                 m_pendingForwards.remove(id);
                 t->deleteLater();
-                const QString newPath = (path.isEmpty() ? QString() : path + ",") + m_call;
+                const QString newPath = (path.isEmpty() ? QString() : path + ",") + m_addr;
                 sendPaced(dest, buildMesh(id, ttl - 1, prio, origin, dest, newPath, inner), urgent);
                 emitEvent("mesh-relayed", {{"id", id}, {"origin", origin}, {"dest", dest}});
             });
@@ -579,7 +585,7 @@ void MeshEngine::relayNewKey(const QString &call, const QString &pub)
 void MeshEngine::requestKey(const QString &call)
 {
     const QString base = baseOf(call);
-    if (base == m_call) return;
+    if (base == m_addr) return;
     if (now() - m_keyRequested.value(base, 0) < KEY_REQ_COOLDOWN_MS) return;   // throttle
     m_keyRequested.insert(base, now());
     rawSend(call, KEYQ_PREFIX);                 // address the full heard callsign
@@ -619,12 +625,12 @@ void MeshEngine::command(const QVariantMap &cmd)
         if (to.isEmpty()) { emitEvent("error", {{"error", "mail: missing recipient"}}); return; }
         const QString payload = MAIL_PREFIX + id + SEP + subject + SEP + body;
         if (cmd.value("mesh").toBool()) {
-            const QString dest = baseOf(to);
-            const QString relay = baseOf(cmd.value("via").toString());
-            const QString mid = randId(m_call + "-");
+            const QString dest = to.trimmed().toUpper();
+            const QString relay = cmd.value("via").toString().trimmed().toUpper();
+            const QString mid = randId(m_addr + "-");
             noteMeshId(mid);
             sendPaced(relay.isEmpty() ? dest : relay,
-                      buildMesh(mid, MESH_MAX_HOPS, "0", m_call, dest, QString(), payload), false);
+                      buildMesh(mid, MESH_MAX_HOPS, "0", m_addr, dest, QString(), payload), false);
             emitEvent("mail-sent", {{"to", to}, {"id", id}, {"subject", subject},
                       {"via", relay.isEmpty() ? "mesh" : relay}});
         } else {
@@ -635,13 +641,13 @@ void MeshEngine::command(const QVariantMap &cmd)
     else if (type == "mesh") {
         const QString dest = cmd.value("dest").toString().trimmed().toUpper();
         const QString text = cmd.value("text").toString();
-        const QString relay = baseOf(cmd.value("via").toString());
+        const QString relay = cmd.value("via").toString().trimmed().toUpper();
         if (dest.isEmpty() || text.isEmpty()) { emitEvent("error", {{"error", "mesh: need dest and text"}}); return; }
-        const QString id = randId(m_call + "-");
+        const QString id = randId(m_addr + "-");
         const bool urgent = cmd.value("urgent").toBool();
         noteMeshId(id);
         sendPaced(relay.isEmpty() ? dest : relay,
-                  buildMesh(id, MESH_MAX_HOPS, urgent ? "1" : "0", m_call, dest, QString(), text), urgent);
+                  buildMesh(id, MESH_MAX_HOPS, urgent ? "1" : "0", m_addr, dest, QString(), text), urgent);
         QVariantMap d{{"id", id}, {"dest", dest}, {"urgent", urgent}};
         if (!relay.isEmpty()) d.insert("via", relay);
         emitEvent("mesh-sent", d);
@@ -690,28 +696,28 @@ void MeshEngine::command(const QVariantMap &cmd)
     }
     else if (type == "park") {
         const QString host = cmd.value("host").toString().trimmed().toUpper();
-        const QString to = baseOf(cmd.value("to").toString());
+        const QString to = cmd.value("to").toString().trimmed().toUpper();
         const QString id = cmd.value("id").toString().left(12);
         QString subject = cmd.value("subject").toString().left(MAIL_SUBJ_MAX);
         subject.replace(QRegularExpression("[\\x00-\\x08\\x0e-\\x1f]"), " ");
         const QString body = cmd.value("body").toString().left(MAIL_BODY_MAX);
         if (host.isEmpty() || to.isEmpty()) { emitEvent("error", {{"error", "park: need host and recipient"}}); return; }
 
-        if (baseOf(host) == m_call) {
+        if (host.toUpper() == m_addr) {
             // SELF-PARK: hold it ourselves — the recipient is off-air. SILENT:
             // NO transmission at all. It goes straight into our own Park box and
             // is delivered later, when we hear the recipient (proactive push).
             bool dup = false;
             for (const Parked &e : m_parkStore) if (e.id == id) { dup = true; break; }
             if (!dup && !id.isEmpty()) {
-                m_parkStore.append({ id, m_call, to, subject, body, now() });   // from = us
+                m_parkStore.append({ id, m_addr, to, subject, body, now() });   // from = us
                 saveParked();
                 m_parkingEnabled = true;   // so we serve/push it (but we do NOT announce)
                 emitEvent("park-mode", {{"enabled", true}, {"holding", m_parkStore.size()},
                           {"recipients", parkRecipients()}});
-                emitEvent("park-stored", {{"id", id}, {"from", m_call}, {"to", to}, {"subject", subject}});
+                emitEvent("park-stored", {{"id", id}, {"from", m_addr}, {"to", to}, {"subject", subject}});
             }
-            emitEvent("park-sent", {{"host", m_call}, {"to", to}, {"id", id}, {"subject", subject},
+            emitEvent("park-sent", {{"host", m_addr}, {"to", to}, {"id", id}, {"subject", subject},
                       {"self", true}});
             return;
         }
@@ -722,7 +728,7 @@ void MeshEngine::command(const QVariantMap &cmd)
         // No host = broadcast to MBOX: "anyone holding my mail, send it." The
         // operator rarely knows WHICH station holds mail for them. Optional id =
         // pull just that one message; empty id = pull all.
-        const QString host = baseOf(cmd.value("host").toString());
+        const QString host = cmd.value("host").toString().trimmed().toUpper();
         const QString id = cmd.value("id").toString();
         rawSend(host.isEmpty() ? MAILBOX_ADDR : host, PREQ_PREFIX + id);
         emitEvent("park-requested", {{"host", host.isEmpty() ? QStringLiteral("(any station)") : host},
@@ -730,7 +736,7 @@ void MeshEngine::command(const QVariantMap &cmd)
     }
     else if (type == "park-status") {
         // "What's waiting for me?" — ask a host (or broadcast) for the list.
-        const QString host = baseOf(cmd.value("host").toString());
+        const QString host = cmd.value("host").toString().trimmed().toUpper();
         rawSend(host.isEmpty() ? MAILBOX_ADDR : host, PSQ_PREFIX);
         emitEvent("park-status-sent", {{"host", host.isEmpty() ? QStringLiteral("(any station)") : host}});
     }
@@ -807,6 +813,19 @@ void MeshEngine::command(const QVariantMap &cmd)
             emitEvent("error", {{"error", "key-generate: set a valid callsign first (Operator profile)"}});
         }
     }
+    else if (type == "identity-export") {    // write the whole keystore to a file (to clone)
+        const QString path = cmd.value("path").toString();
+        const bool okE = m_ks && !path.isEmpty() && m_ks->saveToFile(path.toStdString());
+        emitEvent("identity-exported", {{"path", path}, {"ok", okE}});
+    }
+    else if (type == "identity-import") {    // adopt a keystore file as our identity
+        const QString path = cmd.value("path").toString();
+        const bool okI = m_ks && !path.isEmpty() && m_ks->importFrom(path.toStdString());
+        if (okI) m_signDefault = m_ks->hasPrivateKey(m_call.toStdString());
+        emitEvent("identity-imported", {{"path", path}, {"ok", okI},
+                  {"fingerprint", okI ? QString::fromStdString(mesh25::fingerprint(m_ks->myPublicKey())) : QString()}});
+        if (okI) emitKeyList();
+    }
     else {
         emitEvent("error", {{"error", "unknown command type: " + type}});
     }
@@ -816,7 +835,7 @@ void MeshEngine::command(const QVariantMap &cmd)
 quint32 MeshEngine::beaconPhase() const
 {
     quint32 h = 0;
-    for (QChar c : m_call) h = (h * 31u + c.unicode());
+    for (QChar c : m_addr) h = (h * 31u + c.unicode());
     return h;
 }
 int MeshEngine::beaconIntervalMs()
@@ -844,7 +863,7 @@ void MeshEngine::sendBeacon()
     const qint64 n = now();
     QList<QPair<qint64, QString>> hs;
     for (auto it = m_heard.constBegin(); it != m_heard.constEnd(); ++it)
-        if (it.key() != m_call && (n - it.value()) <= (qint64)HEARD_WINDOW_S * 1000)
+        if (it.key() != m_addr && (n - it.value()) <= (qint64)HEARD_WINDOW_S * 1000)
             hs.append({ it.value(), it.key() });
     std::sort(hs.begin(), hs.end(), [](const auto &a, const auto &b){ return a.first > b.first; });
     QStringList neigh;
@@ -880,7 +899,7 @@ static QString parkFilePath(const QString &call)
 void MeshEngine::loadParked()
 {
     m_parkStore.clear();
-    QFile f(parkFilePath(m_call));
+    QFile f(parkFilePath(m_addr));
     if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return;
     while (!f.atEnd()) {
         const QString line = QString::fromUtf8(f.readLine());
@@ -892,8 +911,8 @@ void MeshEngine::loadParked()
 }
 void MeshEngine::saveParked() const
 {
-    QDir().mkpath(QFileInfo(parkFilePath(m_call)).absolutePath());
-    QFile f(parkFilePath(m_call));
+    QDir().mkpath(QFileInfo(parkFilePath(m_addr)).absolutePath());
+    QFile f(parkFilePath(m_addr));
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return;
     for (const auto &e : m_parkStore) {
         const QString line = QStringList{ e.id, e.from, e.to, e.subject,

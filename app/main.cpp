@@ -22,7 +22,13 @@ int main(int argc, char *argv[])
     parser.addVersionOption();
     parser.addOption({"kiss", "KISS device: kiss://host:port or a serial path.", "device"});
     parser.addOption({"baud", "Serial baud rate (default 9600).", "baud", "9600"});
+    parser.addOption({"ssid", "AX.25 SSID for THIS station, 0-15 (base 24/7 vs "
+                              "mobile). Overrides MESH25_SSID.", "ssid"});
     parser.process(app);
+
+    // One operator, several stations: the SSID identifies the station, the
+    // callsign identifies the operator (and holds the one signing key).
+    if (parser.isSet("ssid")) qputenv("MESH25_SSID", parser.value("ssid").toUtf8());
 
     const QString kiss = parser.value("kiss");       // empty -> env/default in MainWindow
     const int     baud = parser.value("baud").toInt();

@@ -1,4 +1,4 @@
-QT += core gui widgets network serialport
+QT += core gui widgets network serialport sql
 
 TARGET   = Mesh25
 TEMPLATE = app
@@ -9,14 +9,29 @@ INCLUDEPATH += engine app
 
 # GUI (carried over from QtChattervox, backend swapped for the in-process engine)
 SOURCES += app/main.cpp app/MainWindow.cpp app/MailWindow.cpp app/NetMapWindow.cpp
-HEADERS += app/MainWindow.h app/MailWindow.h app/NetMapWindow.h app/Geo.h
+HEADERS += app/MainWindow.h app/MailWindow.h app/NetMapWindow.h app/Geo.h app/WindowMemory.h
 
 # Native engine (no Node, no bridge)
 SOURCES += engine/Crypto.cpp engine/Compression.cpp engine/Packet.cpp \
            engine/Keystore.cpp engine/Ax25.cpp engine/KissFraming.cpp \
-           engine/KissTnc.cpp engine/MeshEngine.cpp
+           engine/KissTnc.cpp engine/MeshEngine.cpp engine/CallsignDb.cpp \
+           engine/MapTiles.cpp
 HEADERS += engine/Hex.h engine/Crypto.h engine/Compression.h engine/Packet.h \
            engine/Keystore.h engine/Ax25.h engine/KissFraming.h \
-           engine/KissTnc.h engine/MeshEngine.h
+           engine/KissTnc.h engine/MeshEngine.h engine/CallsignDb.h \
+           engine/MapTiles.h
+
+# Scripted-drill support (ScenarioRunner + on-screen typing + the three
+# Shift+Ctrl bindings) is a DEV facility for demo recordings and scripted
+# on-air tests. It is EXCLUDED from production builds at the build level:
+# the sources are not compiled, nothing is linked, and all GUI touchpoints
+# are behind #ifdef MESH25_DRILL - a production binary contains none of it.
+#     dev build:   ./build.sh --drill     (qmake6 Mesh25.pro CONFIG+=drill)
+#     prod build:  ./build.sh
+drill {
+    DEFINES += MESH25_DRILL
+    SOURCES += engine/ScenarioRunner.cpp
+    HEADERS += engine/ScenarioRunner.h
+}
 
 LIBS += -lssl -lcrypto -lz

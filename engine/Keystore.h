@@ -30,6 +30,13 @@ public:
     void load();              // from path() (no-op if the file is absent)
     void save() const;        // to path()
 
+    // Export the whole keystore (identity + learned peer keys) to a file, and
+    // adopt a keystore file as our own (for cloning an identity to another
+    // station of the same operator, e.g. VA2OPS-1 → VA2OPS-2). importFrom
+    // REPLACES the in-memory store with the file's contents, then saves to path().
+    bool saveToFile(const std::string &file) const;
+    bool importFrom(const std::string &file);
+
     // Create + store our own identity (keypair with a private key) and save.
     KeyPair generateIdentity(const std::string &callsign);
 
@@ -65,6 +72,7 @@ private:
     std::string m_myPublic;                                           // our own public key hex
 
     static std::string normalize(const std::string &callsign);       // upper + strip SSID
+    void loadFrom(const std::string &file);                          // parse a keystore file
 };
 
 } // namespace mesh25

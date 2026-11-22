@@ -21,7 +21,7 @@ g++ -std=c++17 -Wall $QTF -Iengine \
     $QTL -lssl -lcrypto -lz -o "$OUT/loop"
 
 rc=0
-for mode in mail via chat park push selfpark keyx keyall keyrelay; do
+for mode in mail via chat park push selfpark keyx keyall keyrelay ssid; do
     "$OUT/loop" "$mode" || rc=1
 done
 exit $rc

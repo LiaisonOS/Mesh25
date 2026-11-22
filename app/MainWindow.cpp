@@ -7,10 +7,14 @@
 //
 
 #include "MainWindow.h"
+#include "WindowMemory.h"
 #include "MailWindow.h"
 #include "NetMapWindow.h"
 #include "Geo.h"
 #include "MeshEngine.h"
+#ifdef MESH25_DRILL
+#include "ScenarioRunner.h"
+#endif
 #include "KissTnc.h"
 #include "Keystore.h"
 #include "Crypto.h"
@@ -33,9 +37,11 @@
 #include <QListWidget>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
+#include <QTreeWidgetItemIterator>
 #include <QSplitter>
 #include <QTimer>
 #include <QInputDialog>
+#include <QFileDialog>
 #include <QColorDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -45,12 +51,20 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QKeySequence>
+#include <QShortcut>
+#include <QApplication>
+#include <QComboBox>
+#include <QPlainTextEdit>
+#include <QAbstractSpinBox>
+#include <QKeyEvent>
+#include <QRandomGenerator>
 #include <QSettings>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QDateTime>
 #include <QScrollBar>
+#include <QStyle>
 #include <QRegularExpression>
 #include <algorithm>
 #include <QPair>
@@ -63,8 +77,13 @@
 #include <QHeaderView>
 #include <QAbstractItemView>
 
+// Default rooms. Codes go in the AX.25 destination address field, so each MUST
+// be 6 characters or fewer: a longer name is silently truncated on the wire and
+// the receiver's joined-room check then misses it, so the traffic vanishes with
+// no error anywhere. ("WEATHER" is 7 — hence "WX".)
 static const struct { const char *code; const char *label; } kDefaultRooms[] = {
     { "CQ",     "CQ"        },
+    { "WX",     "Weather"   },
     { "LOUNGE", "Lounge"    },
     { "EMERG",  "Emergency" },
 };
@@ -86,6 +105,12 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
 
     m_status = new QLabel("Starting…", central);
     root->addWidget(m_status);
+
+    // NOTE: no drill indicator in this window, by design. The main window is
+    // what gets recorded, and it must look IDENTICAL whether a scenario is
+    // running or not — a widget appearing would also shift the layout
+    // mid-take. Drill state lives in a separate window (Scenario ▸ Drill
+    // monitor) and in scenario-<station>.log.
 
     m_gpsLabel = new QLabel("📍 position: —", central);
     m_gpsLabel->setToolTip("Position used for your beacon. GPS live = from gpsd; "
@@ -147,22 +172,26 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     });
     connect(m_roster, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem *it) {
         if (it) m_expanded.insert(it->data(0, Qt::UserRole).toString());
+        fitRosterWidth();
     });
     connect(m_roster, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem *it) {
         if (it) m_expanded.remove(it->data(0, Qt::UserRole).toString());
+        fitRosterWidth();
     });
 
-    QSplitter *split = new QSplitter(Qt::Horizontal, central);
-    split->addWidget(rosterPanel);
-    split->addWidget(m_tabs);
-    split->setStretchFactor(0, 0);
-    split->setStretchFactor(1, 1);
-    split->setSizes(QList<int>{180, 500});
-    root->addWidget(split, 1);
+    m_split = new QSplitter(Qt::Horizontal, central);
+    m_split->addWidget(rosterPanel);
+    m_split->addWidget(m_tabs);
+    m_split->setStretchFactor(0, 0);
+    m_split->setStretchFactor(1, 1);
+    m_split->setSizes(QList<int>{180, 500});
+    root->addWidget(m_split, 1);
 
     QHBoxLayout *row = new QHBoxLayout();
     row->setSpacing(6);
     m_input = new QLineEdit(central);
+    m_input->installEventFilter(this);      // Up/Down recall
+    qApp->installEventFilter(this);         // type-anywhere -> message field
     m_input->setPlaceholderText("Type a message, press Enter to send…");
     m_send = new QPushButton("Send", central);
     row->addWidget(m_input, 1);
@@ -171,9 +200,11 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
 
     setCentralWidget(central);
     setupMenu();
+    WindowMemory::attach(this, "main");   // size, position, maximized — across runs
 
     connect(m_send,  &QPushButton::clicked,     this, &MainWindow::sendCurrent);
     connect(m_input, &QLineEdit::returnPressed, this, &MainWindow::sendCurrent);
+    connect(m_tabs, &QTabWidget::currentChanged, this, [this] { m_recallPos = -1; });
 
     for (const auto &r : kDefaultRooms) {
         const QString code = QString::fromLatin1(r.code);
@@ -212,6 +243,13 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
 
 void MainWindow::setupMenu()
 {
+    // One operator can run several stations at once — a base on air 24/7 and a
+    // mobile. The callsign identifies the operator (and holds the one signing
+    // key); the SSID identifies THIS station.
+    QMenu *station = menuBar()->addMenu("&Station");
+    connect(station->addAction("SSID (this station)…"), &QAction::triggered,
+            this, &MainWindow::setStationSsid);
+
     QMenu *view = menuBar()->addMenu("&View");
 
     QMenu *theme = view->addMenu("&Theme");
@@ -245,6 +283,10 @@ void MainWindow::setupMenu()
     QAction *clearMsgs = view->addAction("Clear this room's messages");
     clearMsgs->setShortcut(QKeySequence("Ctrl+L"));
     connect(clearMsgs, &QAction::triggered, this, &MainWindow::clearCurrentRoom);
+    // Clear EVERY room at once, no confirmation (local view only). Key binding
+    // only — no menu entry.
+    auto *clearAll = new QShortcut(QKeySequence("Shift+Ctrl+C"), this);
+    connect(clearAll, &QShortcut::activated, this, &MainWindow::clearAllRooms);
 
     QMenu *beacon = menuBar()->addMenu("&Beacon");
     QAction *beaconNowAct = beacon->addAction("Beacon now");
@@ -290,6 +332,19 @@ void MainWindow::setupMenu()
     connect(mesh, &QAction::triggered, this, [this]() { sendMesh(false); });
     connect(net->addAction("Send URGENT via mesh… (Emergency)"), &QAction::triggered,
             this, [this]() { sendMesh(true); });
+
+#ifdef MESH25_DRILL
+    // Scripted drill: NO menu and no on-screen indicator anywhere. This window
+    // is what gets recorded and must look identical whether a drill is running
+    // or not. The three bindings below are the only interface; progress goes to
+    // ~/.local/share/liaisonos/mesh25/scenario-<station>.log.
+    auto *scLoad = new QShortcut(QKeySequence("Shift+Ctrl+L"), this);
+    connect(scLoad, &QShortcut::activated, this, &MainWindow::loadScenario);
+    auto *scRoll = new QShortcut(QKeySequence("Shift+Ctrl+R"), this);
+    connect(scRoll, &QShortcut::activated, this, &MainWindow::rollScenario);
+    auto *scStop = new QShortcut(QKeySequence("Shift+Ctrl+S"), this);
+    connect(scStop, &QShortcut::activated, this, &MainWindow::stopScenario);
+#endif
 
     QMenu *keys = menuBar()->addMenu("&Keys");
     QAction *keyMgmt = keys->addAction("🔑 Key management…");
@@ -426,6 +481,7 @@ void MainWindow::openNetworkMap()
         // "transient for" the main window), so it won't stay pinned on top and
         // can be moved/sent behind — important on a small tablet.
         m_netmap = new NetMapWindow(nullptr);
+        WindowMemory::attach(m_netmap, "netmap");
         m_netmap->setAttribute(Qt::WA_QuitOnClose, false);   // closing it won't quit the app
         connect(m_netmap, &NetMapWindow::refreshRequested, this, &MainWindow::pushNetMap);
         connect(m_netmap, &NetMapWindow::stationActivated, this, [this](const QString &c) {
@@ -639,7 +695,8 @@ void MainWindow::openAbout()
         "<p>Mesh25 is a clean-sheet, all-C++ reimplementation (no Node.js). It keeps the "
         "spirit — <i>authenticated text over amateur radio</i> — while using a new packet "
         "format and upgrading the cryptography from ChatterVox's ECDSA P-192 to <b>Ed25519</b>. "
-        "The &ldquo;25&rdquo; is a nod to Ed25519. Our deepest thanks to Brannon Dorsey and "
+        "The &ldquo;25&rdquo; is a nod to <b>AX.25</b> — the packet-radio protocol it rides "
+        "on — and a happy echo of Ed25519. Our deepest thanks to Brannon Dorsey and "
         "the ChatterVox project for the foundation and the inspiration.</p>"
 
         "<h3 style='color:%1;'>Author</h3>"
@@ -666,7 +723,8 @@ void MainWindow::openAbout()
         "<p>Mesh25 est une réécriture complète en C++ (sans Node.js). Il conserve l'esprit — "
         "<i>du texte authentifié sur les ondes amateurs</i> — tout en adoptant un nouveau "
         "format de paquet et en remplaçant la cryptographie ECDSA P-192 de ChatterVox par "
-        "<b>Ed25519</b>. Le &laquo;&nbsp;25&nbsp;&raquo; est un clin d'œil à Ed25519. Un "
+        "<b>Ed25519</b>. Le &laquo;&nbsp;25&nbsp;&raquo; est un clin d'œil à <b>AX.25</b> — le "
+        "protocole radio par paquet sur lequel il circule — et un écho d'Ed25519. Un "
         "immense merci à Brannon Dorsey et au projet ChatterVox pour la fondation et "
         "l'inspiration.</p>"
 
@@ -743,6 +801,7 @@ MailWindow *MainWindow::mailbox()
     if (!m_mail) {
         // Parentless → independent window, not pinned on top of the main window.
         m_mail = new MailWindow(m_me, nullptr);
+        WindowMemory::attach(m_mail, "mail");
         m_mail->setAttribute(Qt::WA_QuitOnClose, false);
         connect(m_mail, &MailWindow::sendRequested, this,
                 [this](const QString &to, const QString &id,
@@ -1162,6 +1221,27 @@ void MainWindow::initBackend()
     m_ssid = dash >= 0 ? call.mid(dash + 1).toInt() : 0;
     const QString base = dash >= 0 ? call.left(dash) : call;
 
+    // SSID override, Mesh25 only. user.json holds the plain callsign because
+    // every other app reads it (Winlink, the logger, APRS), but one operator
+    // legitimately runs several stations at once — a base on air 24/7 and a
+    // mobile that appears on the road. --ssid / MESH25_SSID gives this station
+    // its own routing address without touching the shared callsign.
+    // Precedence: the SSID set in Mesh25 (Station ▸ SSID…) wins, then the
+    // MESH25_SSID env override for automation, then a dash in the callsign.
+    {
+        QSettings st;
+        if (st.contains("station/ssid")) {
+            const int v = st.value("station/ssid").toInt();
+            if (v >= 0 && v <= 15) m_ssid = v;
+        } else {
+            const QString ssidEnv = qEnvironmentVariable("MESH25_SSID");
+            bool ok = false;
+            const int v = ssidEnv.toInt(&ok);
+            if (!ssidEnv.isEmpty() && ok && v >= 0 && v <= 15) m_ssid = v;
+        }
+    }
+    m_baseCall = base;
+
     // KISS device: a chain-arg (set by the mode def) wins; else env; else the
     // Direwolf TCP default.
     if (m_kissDevice.isEmpty()) {
@@ -1193,9 +1273,221 @@ void MainWindow::engineCommand(const QJsonObject &cmd)
 
 // Engine -> GUI. Convert to a QJsonObject so the existing handlers (which read
 // o.value(...).toString()/toArray()/etc.) work unchanged.
+#ifdef MESH25_DRILL
+// How long this operator takes to NOTICE traffic in another room before
+// switching over. Each station gets its own reaction band derived from its
+// callsign (deterministic, unlike qHash which is seeded per process), plus
+// jitter inside the band — so two stations watching the same room never
+// switch at the same instant, which would read as fake on camera.
+int MainWindow::noticeDelayMs() const
+{
+    unsigned sum = 0;
+    for (QChar c : m_me) sum += c.unicode();
+    const int band = sum % 3;                     // 0, 1 or 2
+    return 1500 + band * 2000 + QRandomGenerator::global()->bounded(1500);
+}
+
+// A scripted chat line is TYPED into the real input box, keystroke by
+// keystroke, then sent exactly as if the operator pressed Enter. The screen
+// recording therefore shows a station being operated, not messages appearing
+// from nowhere — the film trick, except the send is real. The text itself
+// comes verbatim from the scenario; this code never composes a word.
+void MainWindow::performScripted(const QJsonObject &action)
+{
+    const QString type = action.value("type").toString();
+
+    // A beacon cue is exactly the operator pressing Beacon now: it goes out with
+    // this station's own configured text and grid, so it places the station on
+    // every network map the way a real beacon does.
+    if (type == "beacon") { beaconNow(); return; }
+
+    // Only room/DM text is acted on screen; anything else goes straight to the
+    // engine (none of it has a visible "typing" equivalent).
+    if (type != "tx" || !m_input || !m_tabs) { engineCommand(action); return; }
+
+    const QString to   = action.value("to").toString();
+    const QString text = action.value("text").toString();
+    if (text.isEmpty()) return;
+
+    if (!m_typeTimer) {
+        m_typeTimer = new QTimer(this);
+        m_typeTimer->setSingleShot(true);
+        connect(m_typeTimer, &QTimer::timeout, this, &MainWindow::typeNextChar);
+    }
+    m_typeTimer->stop();
+    m_typeText = text;
+    m_typePos  = 0;
+    m_input->clear();
+
+    if (activeChannelKey() != to) {
+        // The message that cued us just landed in a room we are not looking
+        // at. A human first NOTICES (the tab lights up), then clicks over,
+        // then reads, then answers — so hold the whole sequence for this
+        // station's own reaction beat before switching. No instant jumps.
+        const QString room = to;
+        QTimer::singleShot(noticeDelayMs(), this, [this, room] {
+            if (m_typeText.isEmpty()) return;        // stopped meanwhile
+            for (int i = 0; i < m_tabs->count(); ++i) {
+                QWidget *w = m_tabs->widget(i);
+                if (w && w->property("channel").toString() == room) {
+                    m_tabs->setCurrentIndex(i); break;
+                }
+            }
+            startTypingAfterPause();
+        });
+        return;
+    }
+    startTypingAfterPause();
+}
+
+// Reading pause, then the keystrokes begin.
+void MainWindow::startTypingAfterPause()
+{
+    m_typeTimer->start(1200 + QRandomGenerator::global()->bounded(1400));
+}
+
+void MainWindow::typeNextChar()
+{
+    if (m_typeText.isEmpty()) return;
+    if (m_typePos < m_typeText.size()) {
+        ++m_typePos;
+        m_input->setText(m_typeText.left(m_typePos));
+        // Human cadence: uneven keystrokes, a longer breath after punctuation
+        // and word breaks.
+        const QChar c = m_typeText.at(m_typePos - 1);
+        int delay = 70 + QRandomGenerator::global()->bounded(110);
+        if (c == ' ')                               delay += QRandomGenerator::global()->bounded(120);
+        if (c == '.' || c == ',' || c == '?')       delay += 180 + QRandomGenerator::global()->bounded(240);
+        m_typeTimer->start(delay);
+        return;
+    }
+    // Line complete: a beat, then send through the ordinary path.
+    m_typeText.clear();
+    QTimer::singleShot(350 + QRandomGenerator::global()->bounded(450), this, [this] {
+        sendCurrent();
+    });
+}
+
+// Drill messages NEVER touch the UI: this window is recorded and must look
+// exactly like a stock station. Everything goes to the log file instead.
+void MainWindow::drillLog(const QString &text)
+{
+    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    QDir().mkpath(dir);
+    QFile f(dir + "/scenario-" + (m_me.isEmpty() ? QStringLiteral("unknown") : m_me) + ".log");
+    if (!f.open(QIODevice::Append | QIODevice::Text)) return;
+    QTextStream ts(&f);
+    ts << QDateTime::currentDateTime().toString(Qt::ISODate) << "  " << text << "\n";
+}
+
+#endif
+// ---- station identity -----------------------------------------------------
+// The SSID is this STATION; the callsign is the operator. A base left on air
+// and a mobile that comes and goes are different stations to the mesh, but the
+// same operator for signing — they share one Ed25519 key.
+
+void MainWindow::setStationSsid()
+{
+    if (!m_engine) {
+        setStatus("The engine is not running yet.", "#d08a2a");
+        return;
+    }
+    bool ok = false;
+    const int cur = m_ssid;
+    const int v = QInputDialog::getInt(
+        this, "Station SSID",
+        QString("SSID for this station (0–15).\n\n"
+                "Callsign %1 identifies you and holds your signing key.\n"
+                "The SSID identifies THIS station, so a base and a mobile\n"
+                "under one callsign are separate stations on the mesh.\n\n"
+                "0 = no SSID   ·   e.g. 1 = base, 2 = mobile").arg(m_baseCall),
+        cur, 0, 15, 1, &ok);
+    if (!ok || v == cur) return;
+
+    m_ssid = v;
+    QSettings().setValue("station/ssid", v);
+
+    // Re-identify live: myAddr() is the AX.25 source on every frame, so this
+    // takes effect on the next transmission with no restart.
+    m_engine->setIdentity(m_baseCall, m_ssid);
+    m_me = m_ssid > 0 ? QString("%1-%2").arg(m_baseCall).arg(m_ssid) : m_baseCall;
+    setWindowTitle(QString("Mesh25 — %1").arg(m_me));
+    setStatus(QString("This station is now %1").arg(m_me), "#5ab887");
+    appendSystem(activeChannelKey(),
+                 QString("Station identity changed to %1. Parked mail is stored per "
+                         "station, so anything held under the old address stays there.")
+                     .arg(m_me));
+
+#ifdef MESH25_DRILL
+    // A loaded scenario was matched against the OLD identity — its cues would
+    // now be for the wrong station, so make the operator reload it.
+    if (m_scenario && m_scenario->state() != ScenarioRunner::State::Empty) {
+        m_scenario->stop();
+        drillLog("Stopped: station identity changed; reload the scenario.");
+    }
+#endif
+
+}
+
+#ifdef MESH25_DRILL
+// ---- scripted drill -------------------------------------------------------
+// A scenario is a fixed script: this station executes only the cues addressed
+// to it, each gated on an engine event it actually observed. Nothing here can
+// compose text — see ScenarioRunner.
+
+void MainWindow::loadScenario()
+{
+    if (!m_engine) {
+        drillLog("Load refused: the engine is not running yet.");
+        return;
+    }
+    const QString file = QFileDialog::getOpenFileName(
+        this, "Load scenario", QDir::homePath(), "Scenario (*.json);;All files (*)");
+    if (file.isEmpty()) return;
+
+    if (!m_scenario) {
+        m_scenario = new ScenarioRunner(m_engine, this);
+        connect(m_scenario, &ScenarioRunner::statusChanged, this,
+                [this](const QString &t) { drillLog(t); });
+        connect(m_scenario, &ScenarioRunner::logLine, this,
+                [this](const QString &t) { drillLog(t); });
+        m_scenario->setPerformer([this](const QJsonObject &a) { performScripted(a); });
+    }
+
+    QString err;
+    if (!m_scenario->load(file, m_me, &err)) {
+        drillLog("NOT LOADED: " + err);
+        return;
+    }
+}
+
+void MainWindow::rollScenario()
+{
+    if (!m_scenario || m_scenario->state() == ScenarioRunner::State::Empty) {
+        drillLog("Roll ignored: no scenario loaded.");
+        return;
+    }
+    m_scenario->roll();
+}
+
+void MainWindow::stopScenario()
+{
+    if (m_typeTimer) m_typeTimer->stop();
+    m_typeText.clear();
+    if (m_input) m_input->clear();
+    if (!m_scenario) return;
+    m_scenario->stop();
+}
+#endif
+
 void MainWindow::onEngineEvent(const QString &type, const QVariantMap &data)
 {
     handleEvent(type, QJsonObject::fromVariantMap(data));
+#ifdef MESH25_DRILL
+    // A loaded scenario watches the same event stream the GUI does, so its
+    // cues fire on what this station actually heard.
+    if (m_scenario) m_scenario->onEvent(type, data);
+#endif
 }
 
 void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
@@ -1203,7 +1495,10 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
     if (type == "ready") {
         const QString call = o.value("callsign").toString();
         const int ssid = o.value("ssid").toInt(0);
-        m_me = ssid > 0 ? QString("%1-%2").arg(call).arg(ssid) : call;
+        // Prefer the engine's own routing address when it reports one.
+        const QString addr = o.value("addr").toString();
+        m_me = !addr.isEmpty() ? addr
+                               : (ssid > 0 ? QString("%1-%2").arg(call).arg(ssid) : call);
         const bool signing = o.value("signing").toBool(false);
         setWindowTitle(QString("Mesh25 — %1").arg(m_me));
         setStatus(QString("Ready as %1%2")
@@ -1222,8 +1517,10 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         // "Beacon on startup": announce presence once when the mode comes up.
         // Continuous beaconing (if enabled) already beacons at start, so only
         // fire the one-shot when continuous mode is off.
+#ifndef MESH25_DRILL
         if (m_beaconAtStart && !m_beaconEnabled)
             beaconNow();
+#endif
         // Restore mailbox-host mode across a bridge (re)spawn.
         if (m_parkHostEnabled) {
             QJsonObject pc;
@@ -1318,6 +1615,20 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
     else if (type == "key-generated") {
         setStatus(QString("🆕 Created your signing key %1 (%2)")
                       .arg(o.value("call").toString(), o.value("fingerprint").toString()), "#4ade80");
+    }
+    else if (type == "identity-exported") {
+        if (o.value("ok").toBool())
+            setStatus(QString("⬆ Identity exported to %1 — import it on your other station")
+                          .arg(o.value("path").toString()), "#4ade80");
+        else
+            setStatus("⚠ Identity export failed (check the path/permissions)", "#cc4444");
+    }
+    else if (type == "identity-imported") {
+        if (o.value("ok").toBool())
+            setStatus(QString("⬇ Identity imported (fingerprint %1) — this station now signs with it")
+                          .arg(o.value("fingerprint").toString()), "#4ade80");
+        else
+            setStatus("⚠ Identity import failed (not a valid keystore file?)", "#cc4444");
     }
     else if (type == "key-learned") {
         setStatus(QString("🔑 Learned %1's key (%2) — its messages now verify")
@@ -1499,6 +1810,29 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         appendMessage(channel, from, msg, meta, /*mine=*/false);
         markUnread(channel);
         markHeard(from);              // heard them directly → onto the roster/map
+
+#ifdef MESH25_DRILL
+        // During a drill, traffic arriving in a background room pulls that tab
+        // into focus after a beat — the way an operator sitting on CQ notices
+        // the WX room light up and clicks over. Scenario runs only, so normal
+        // operation keeps its tab discipline.
+        if (m_scenario
+            && (m_scenario->state() == ScenarioRunner::State::Armed
+                || m_scenario->state() == ScenarioRunner::State::Running)
+            && kind == "room" && activeChannelKey() != channel) {
+            QTimer::singleShot(noticeDelayMs(), this, [this, channel] {
+                if (!m_tabs) return;
+                if (activeChannelKey() == channel) return;   // already there
+                for (int i = 0; i < m_tabs->count(); ++i) {
+                    QWidget *w = m_tabs->widget(i);
+                    if (w && w->property("channel").toString() == channel) {
+                        m_tabs->setCurrentIndex(i);
+                        break;
+                    }
+                }
+            });
+        }
+#endif
     }
     else if (type == "tx") {
         const QString msg     = o.value("message").toString();
@@ -1527,7 +1861,76 @@ void MainWindow::sendCurrent()
     cmd.insert("to", to);
     cmd.insert("text", text);
     engineCommand(cmd);
+    QStringList &h = m_sentHistory[to];
+    if (h.isEmpty() || h.last() != text) h.append(text);
+    while (h.size() > 50) h.removeFirst();
+    m_recallPos = -1;
+    m_recallDraft.clear();
     m_input->clear();
+}
+
+// Step through this room's sent messages: -1 = older (Up), +1 = newer (Down).
+// The first Up keeps whatever was being typed, so Down past the newest entry
+// gives it back — the same feel as a shell prompt.
+void MainWindow::recall(int step)
+{
+    const QStringList h = m_sentHistory.value(activeChannelKey());
+    if (h.isEmpty()) return;
+    if (m_recallPos < 0) {
+        if (step > 0) return;                 // nothing newer than the draft
+        m_recallDraft = m_input->text();
+        m_recallPos = h.size();
+    }
+    const int pos = m_recallPos + step;
+    if (pos < 0) return;                      // already at the oldest
+    if (pos >= h.size()) {                    // walked past the newest
+        m_recallPos = -1;
+        m_input->setText(m_recallDraft);
+        return;
+    }
+    m_recallPos = pos;
+    m_input->setText(h.at(pos));
+    m_input->end(false);                      // cursor at the end, ready to edit
+}
+
+bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
+{
+    if (ev->type() != QEvent::KeyPress)
+        return QMainWindow::eventFilter(obj, ev);
+    auto *ke = static_cast<QKeyEvent *>(ev);
+
+    // Up/Down inside the message field: recall sent messages for this room.
+    if (obj == m_input) {
+        if (ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))
+            return false;
+        if (ke->key() == Qt::Key_Up)   { recall(-1); return true; }
+        if (ke->key() == Qt::Key_Down) { recall(+1); return true; }
+        return false;
+    }
+
+    // Type-anywhere: a plain letter pressed anywhere in THIS window, while the
+    // focus is not already in something editable, goes to the message field.
+    auto *w = qobject_cast<QWidget *>(obj);
+    if (!w || w->window() != this || !m_input || !m_input->isEnabled())
+        return false;
+    if (ke->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))
+        return false;                         // shortcuts stay shortcuts
+    const QString t = ke->text();
+    if (t.size() != 1 || !t.at(0).isLetter())
+        return false;
+    QWidget *f = QApplication::focusWidget();
+    if (f == m_input) return false;
+    if (qobject_cast<QLineEdit *>(f) || qobject_cast<QAbstractSpinBox *>(f))
+        return false;                         // another field is taking input
+    if (auto *te = qobject_cast<QTextEdit *>(f); te && !te->isReadOnly())
+        return false;
+    if (auto *pe = qobject_cast<QPlainTextEdit *>(f); pe && !pe->isReadOnly())
+        return false;
+    if (auto *cb = qobject_cast<QComboBox *>(f); cb && cb->isEditable())
+        return false;
+    m_input->setFocus(Qt::OtherFocusReason);
+    m_input->insert(t);
+    return true;
 }
 
 void MainWindow::joinRoom(const QString &code)
@@ -1590,6 +1993,12 @@ void MainWindow::openDmTo(const QString &callsign)
 
 void MainWindow::startBeaconIfEnabled()
 {
+#ifdef MESH25_DRILL
+    // Drill build: NO automatic beacons, whatever the Beacon menu says. On a
+    // recorded take every beacon must come from a scenario cue or Ctrl+B, so a
+    // station never shows up on a network map before its moment.
+    return;
+#endif
     if (!m_beaconEnabled || !m_ready || !m_engine)
         return;
     QJsonObject cmd;
@@ -1711,8 +2120,14 @@ void MainWindow::openKeys()
         m_keysMe->setStyleSheet("font-weight:bold;");
         QPushButton *genBtn = new QPushButton("🆕 Generate my key", m_keysWin);
         genBtn->setToolTip("Create your Ed25519 signing identity (or make a fresh one)");
+        QPushButton *expBtn = new QPushButton("⬆ Export…", m_keysWin);
+        expBtn->setToolTip("Save your identity to a file (to copy to another of YOUR stations, e.g. a -2)");
+        QPushButton *impBtn = new QPushButton("⬇ Import…", m_keysWin);
+        impBtn->setToolTip("Adopt an identity file from another of your stations (replaces this one's)");
         meRow->addWidget(m_keysMe, 1);
         meRow->addWidget(genBtn);
+        meRow->addWidget(expBtn);
+        meRow->addWidget(impBtn);
         lay->addLayout(meRow);
         connect(genBtn, &QPushButton::clicked, this, [this]() {
             const auto r = QMessageBox::question(m_keysWin, "Generate signing key",
@@ -1722,6 +2137,29 @@ void MainWindow::openKeys()
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r != QMessageBox::Yes) return;
             QJsonObject c; c.insert("type", "key-generate"); engineCommand(c);
+        });
+        // Export: write this station's keystore to a file (USB) to clone to another
+        // station of the same operator (same base callsign → must share the key).
+        connect(expBtn, &QPushButton::clicked, this, [this]() {
+            const QString def = QDir::homePath() + "/mesh25-identity-" + m_me + ".txt";
+            const QString path = QFileDialog::getSaveFileName(m_keysWin,
+                "Export Mesh25 identity", def, "Mesh25 keystore (*.txt)");
+            if (path.isEmpty()) return;
+            QJsonObject c; c.insert("type", "identity-export"); c.insert("path", path); engineCommand(c);
+        });
+        // Import: adopt an identity file (REPLACES this station's identity + peer keys).
+        connect(impBtn, &QPushButton::clicked, this, [this]() {
+            const auto r = QMessageBox::warning(m_keysWin, "Import identity",
+                "Replace THIS station's identity with the one in the file?\n\n"
+                "Use this only to share one operator's key across their own stations "
+                "(e.g. copy VA2OPS-1's key to VA2OPS-2). It overwrites the current key "
+                "and learned station keys here.",
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (r != QMessageBox::Yes) return;
+            const QString path = QFileDialog::getOpenFileName(m_keysWin,
+                "Import Mesh25 identity", QDir::homePath(), "Mesh25 keystore (*.txt);;All files (*)");
+            if (path.isEmpty()) return;
+            QJsonObject c; c.insert("type", "identity-import"); c.insert("path", path); engineCommand(c);
         });
         QLabel *hint = new QLabel("Station keys are learned automatically on first contact. "
                                   "Confirm a fingerprint over voice, then mark it verified.", m_keysWin);
@@ -1926,6 +2364,76 @@ void MainWindow::refreshRoster()
         }
         top->setExpanded(m_expanded.contains(call));
     }
+    fitRosterWidth();
+}
+
+// Clear every room's local view at once — no prompt. Local only: nothing is
+// sent on air, and the history files are rewritten empty.
+void MainWindow::clearAllRooms()
+{
+    for (auto it = m_logs.begin(); it != m_logs.end(); ++it) {
+        m_history[it.key()].clear();
+        if (it.value()) it.value()->clear();
+    }
+    saveHistory();
+#ifdef MESH25_DRILL
+    // Drill build: also forget every heard station, so the roster and the
+    // network map start EMPTY at the moment the operator chooses — right
+    // before rolling a recorded take. (Not persisted anyway; this just avoids
+    // a restart.) Stations reappear as they are heard again.
+    m_stations.clear();
+    m_expanded.clear();
+    refreshRoster();
+    pushNetMap();
+#endif
+}
+
+// Size the Stations-on-Air panel to its widest entry, so new stations show in
+// full without dragging the splitter. Grows and shrinks with the roster,
+// bounded so the chat area always keeps most of the window.
+void MainWindow::fitRosterWidth()
+{
+    if (!m_split || !m_roster) return;
+    const int total = m_split->width();
+    if (total <= 0) return;                       // not laid out yet
+    m_roster->ensurePolished();                   // stylesheet font applied before measuring
+
+    // Measure the widest VISIBLE entry directly (text + its tree indent).
+    // columnWidth() can't be used: the last column stretches to the panel, so
+    // it would report the panel's own width and the panel could never shrink.
+    int widest = 0;
+    for (QTreeWidgetItemIterator it(m_roster); *it; ++it) {
+        QTreeWidgetItem *item = *it;
+        bool shown = !item->isHidden();
+        for (QTreeWidgetItem *p = item->parent(); shown && p; p = p->parent())
+            shown = p->isExpanded();               // collapsed branch: not on screen
+        if (!shown) continue;
+        int depth = 0;
+        for (QTreeWidgetItem *p = item->parent(); p; p = p->parent()) ++depth;
+        // Measure with the font the roster actually DRAWS with: the theme's
+        // stylesheet font-size lands on the widget, not on the items, so
+        // item->font(0) is the plain default and under-measures the text.
+        const QFontMetrics fm = item->data(0, Qt::FontRole).isValid()
+                              ? QFontMetrics(item->font(0))
+                              : m_roster->fontMetrics();
+        const int w = fm.horizontalAdvance(item->text(0))
+                    + (depth + 1) * m_roster->indentation();   // +1: root decoration
+        widest = qMax(widest, w);
+    }
+    int need = widest
+             + m_roster->frameWidth() * 2
+             + 2 * m_roster->style()->pixelMetric(QStyle::PM_FocusFrameHMargin)
+             + 24;                                 // item padding + breathing room
+    if (m_roster->verticalScrollBar() && m_roster->verticalScrollBar()->isVisible())
+        need += m_roster->verticalScrollBar()->width();
+
+    const int minW = 150;                          // fits the STATIONS ON AIR header
+    const int maxW = total * 45 / 100;             // never more than 45% of the window
+    const int left = qBound(minW, need, qMax(minW, maxW));
+
+    const QList<int> cur = m_split->sizes();
+    if (!cur.isEmpty() && qAbs(cur.first() - left) < 4) return;   // already fits
+    m_split->setSizes(QList<int>{left, total - left - m_split->handleWidth()});
 }
 
 // ---- tabs -----------------------------------------------------------------
