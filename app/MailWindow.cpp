@@ -28,6 +28,8 @@
 #include <QRegularExpression>
 #include <QMessageBox>
 #include <QTimer>
+#include <QSet>
+#include <memory>
 #include <QRandomGenerator>
 #include <QColor>
 
@@ -153,6 +155,18 @@ void MailWindow::load()
     };
     m_inbox = readArr(o.value("inbox").toArray());
     m_sent  = readArr(o.value("sent").toArray());
+    // One Sent entry per message id (an earlier build could file a copy).
+    {
+        QSet<QString> seen;
+        for (int i = 0; i < m_sent.size(); ) {
+            const QString id = m_sent[i].id;
+            if (!id.isEmpty() && seen.contains(id)) {
+                for (Mail &k : m_sent)            // keep the delivered mark if the copy had it
+                    if (k.id == id && m_sent[i].acked) { k.acked = true; break; }
+                m_sent.removeAt(i);
+            } else { seen.insert(id); ++i; }
+        }
+    }
 }
 
 void MailWindow::save()
@@ -212,15 +226,88 @@ void MailWindow::addIncoming(const QString &from, const QString &subject, const 
 
 void MailWindow::markAcked(const QString &id)
 {
-    for (Mail &m : m_sent) {
-        if (m.id == id && !m.acked) {
-            m.acked = true;
-            save();
-            if (m_folder == FSent) refresh();
-            return;
-        }
+    bool changed = false;
+    for (Mail &m : m_sent)
+        if (m.id == id && !m.acked) { m.acked = true; changed = true; }
+    if (changed) { save(); if (m_folder == FSent) refresh(); }
+#ifdef MESH25_DRILL
+    if (m_endPending && id == m_lastScriptedId) {      // last scripted mail delivered
+        m_endPending = false;
+        if (m_folder == FSent && !m_sent.isEmpty()) m_list->setCurrentRow(0);
+        QTimer::singleShot(3000, this, [this] { revealNewestInbox(); });
     }
+#endif
 }
+
+void MailWindow::recordSent(const QString &to, const QString &id, const QString &subject,
+                            const QString &body, bool mesh)
+{
+    if (id.isEmpty()) return;
+    for (const Mail &x : m_sent) if (x.id == id) return;   // composed here: already filed
+    Mail m;
+    m.peer = to; m.id = id; m.subject = subject; m.body = body; m.mesh = mesh;
+    m.ts = m.lastAttempt = QDateTime::currentMSecsSinceEpoch();
+    m.attempts = 1;
+    m_sent.prepend(m);
+    save();
+    if (m_folder == FSent) refresh();
+}
+
+#ifdef MESH25_DRILL
+void MailWindow::scriptedSend(const QString &to, const QString &subject, const QString &body)
+{
+    show(); raise(); activateWindow();
+    m_scriptBusy = true;
+    const bool reply = subject.startsWith("Re:", Qt::CaseInsensitive);
+    if (reply) {
+        // Find the mail we are answering and show it, like an operator about
+        // to press Reply.
+        showInbox();
+        const QString orig = subject.mid(3).trimmed();
+        const QString base = to.section('-', 0, 0).toUpper();
+        for (int i = 0; i < m_inbox.size(); ++i)
+            if (m_inbox[i].peer.section('-', 0, 0).toUpper() == base
+                && m_inbox[i].subject.contains(orig, Qt::CaseInsensitive)) {
+                m_list->setCurrentRow(i);
+                break;
+            }
+    }
+    QTimer::singleShot(reply ? 2500 : 900, this, [this, to, subject, body, reply]() {
+        m_script = Script{ true, !reply, to, subject, body };
+        openCompose(reply ? to : QString());
+    });
+}
+
+void MailWindow::revealNewestInbox()
+{
+    show(); raise();
+    showInbox();
+    if (m_list->count() > 0) m_list->setCurrentRow(0);
+}
+
+void MailWindow::endInInboxAfterDelivery()
+{
+    // Still typing or sending the last mail: wait for it, then for its receipt.
+    if (m_scriptBusy) {
+        m_endPending = true;
+        QTimer::singleShot(120000, this, [this] {      // no receipt: finish anyway
+            if (m_endPending) { m_endPending = false; revealNewestInbox(); }
+        });
+        return;
+    }
+    bool delivered = m_lastScriptedId.isEmpty();
+    for (const Mail &m : m_sent)
+        if (m.id == m_lastScriptedId && m.acked) delivered = true;
+    if (delivered) {                 // let the delivered mark be seen, then go
+        QTimer::singleShot(3000, this, [this] { revealNewestInbox(); });
+        return;
+    }
+    m_endPending = true;             // markAcked() finishes it
+    QTimer::singleShot(90000, this, [this] {           // no receipt: finish anyway
+        if (m_endPending) { m_endPending = false; revealNewestInbox(); }
+    });
+}
+#endif
 
 void MailWindow::retryTick()
 {
@@ -540,12 +627,68 @@ void MailWindow::openCompose(const QString &to)
                 }
             }
         }
-        transmit(m);                 // sends + attempts=1
+        // File it in Sent BEFORE transmitting: the engine reports the send
+        // straight back, and that report must find this mail, not add a copy.
         m_sent.prepend(m);
+        transmit(m_sent.first());    // sends + attempts=1
         save();
         showSent();                  // switch to Sent so they see it go pending
         dlg.accept();
     });
 
+#ifdef MESH25_DRILL
+    // A scripted drill types the mail into this very dialog, keystroke by
+    // keystroke, then presses Send - the normal path does the rest.
+    const bool scripted = m_script.on;
+    if (scripted) {
+        const Script sc = m_script;
+        m_script = Script{};
+        struct Typing { int stage = 0, pos = 0, wait = 0; };
+        auto st = std::make_shared<Typing>();
+        QTimer *typer = new QTimer(&dlg);
+        typer->setInterval(55);
+        connect(typer, &QTimer::timeout, &dlg,
+                [st, sc, toEdit, subjEdit, bodyEdit, meshCheck, sendBtn, typer]() {
+            if (st->wait > 0) { --st->wait; return; }
+            auto typeInto = [&](const QString &text, auto put, int pauseAfter) {
+                if (st->pos < text.size()) { put(text.at(st->pos++)); return; }
+                st->pos = 0; ++st->stage; st->wait = pauseAfter;
+            };
+            switch (st->stage) {
+            case 0:   // To: (a new mail; a reply already has it)
+                if (!sc.typeTo) { ++st->stage; break; }
+                toEdit->setFocus();
+                typeInto(sc.to, [&](QChar c){ toEdit->insert(QString(c)); }, 8);
+                break;
+            case 1:
+                subjEdit->setFocus();
+                typeInto(sc.subject, [&](QChar c){ subjEdit->insert(QString(c)); }, 8);
+                break;
+            case 2:
+                bodyEdit->setFocus();
+                typeInto(sc.body, [&](QChar c){ bodyEdit->insertPlainText(QString(c)); }, 12);
+                break;
+            case 3:   // direct mail: untick the mesh relay, then a beat before Send
+                if (meshCheck->isChecked()) meshCheck->click();
+                ++st->stage; st->wait = 14;
+                break;
+            default:
+                typer->stop();
+                sendBtn->click();
+                break;
+            }
+        });
+        QTimer::singleShot(900, typer, [typer]{ typer->start(); });
+    }
+#endif
     dlg.exec();
+#ifdef MESH25_DRILL
+    if (scripted) {
+        m_scriptBusy = false;
+        if (m_folder == FSent && m_list->count() > 0) {
+            m_list->setCurrentRow(0);    // show the mail just sent (pending -> delivered)
+            m_lastScriptedId = m_sent.first().id;
+        }
+    }
+#endif
 }

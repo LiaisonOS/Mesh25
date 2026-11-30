@@ -110,6 +110,103 @@ beacon phase, the parked-mail file) compares the full address. Signing and the
 keystore always use the base callsign. `test/build-loop.sh ssid` is the
 regression: one callsign, two stations, relayed through the base.
 
+## Numbered chat, lost-message recovery, QRT (v1.1)
+
+AX.25 UI frames are fire-and-forget, so a chat line that isn't decoded used to
+be gone without anyone knowing. Since v1.1 (LiaisonOS 2.4.9) every station
+numbers its own messages per room and per direct conversation — CQ-1, CQ-2… —
+inside the signed text:
+
+```
+\001C\001<origin>|<room>|<MMDDhhmmss>|<seq>|<text>      (UTC)
+```
+
+- The counter survives restarts and goes back to 1 at 00:00 UTC (sender's clock).
+- A receiver starts at the first number it hears from a station. A hole after
+  that shows as `⋯ message #2 from VA2GWM missing — requesting…`.
+- After a random 2–8 s wait the receiver asks the room once (`RREQ`), unless
+  another station already asked. One request lists **everything** the station
+  is missing — several numbers, several authors, several rooms — and goes out
+  unsigned (the resend it triggers carries the author's own signature), so it
+  is a small frame. Every station that missed any of those lines is filled in
+  by the same resends. The author answers first; if it doesn't, any
+  station holding the line resends the **original frame** — the author is in the
+  signed text, so the copy still verifies against the author.
+- Recovery traffic yields to the channel: requests and resends wait for a quiet
+  moment, a pending resend is dropped if another station's copy is heard, and
+  above 20 frames/min heard all recovery delays stretch (up to 4×).
+- The recovered line goes where it was said: after the author's previous line
+  and before its next one, and between those by the author's send time
+  (`app/ChatOrder.h`, tested by `test/chatorder_test.cpp`). It shows in italics
+  with an orange `late` mark and the time it was said.
+  After 3 unanswered asks it becomes `✗ … not received`.
+- Every numbered line shows its number after the time (`13:25:42 · #67`). The
+  "say again" of chat: when someone asks in the room for #67, the author's
+  operator types **`SMA#67`** (also `SMA-67`, `SMA 67`, a range `SMA#60-67`).
+  The original frame goes to the room again; stations missing it fill it in at
+  its place, stations that have it ignore it. `SMA#67 VA2GWM` sends another
+  station's line from the copy held here (still signed by VA2GWM). Nothing is
+  sent unless an operator asks — a missed line nobody cares about costs nothing.
+  This also covers what automatic recovery cannot see: a line from before a
+  station came on the air.
+- On a normal close (window closed, or SIGTERM when the mode stops) Mesh25 sends
+  `QRT` twice to `QRT`, carrying its last number per room. Others show
+  `VA2GWM QRT 14:32` in those rooms, gray it out in the roster, and request a
+  final line they missed while the station is still on the air.
+
+### Slowing down by design on a busy frequency
+
+Each station measures the frequency from every frame it hears and sends: how
+much of the last 30 s someone was transmitting, how many lines are going
+missing, how many stations are active. That gives three states:
+
+- **Normal** — a line leaves the moment Send is pressed (as always).
+- **Busy** — the line is held in an **outbox** and leaves at a clear moment,
+  within this station's fair share of the air, with a random pause so waiting
+  stations don't all jump in at once.
+- **Congested** — lines are being lost: the station halves its share, then
+  earns it back gently while the frequency stays calm (slower fast, faster
+  gently — it finds its own pace).
+
+**Listen before talk, on every line** — even on a normal frequency a line only
+keys up once the other stations have been silent for 2 s (like waiting for the
+other station to unkey on voice). Mesh25 only learns someone transmitted when
+their whole frame is decoded, ~1.6 s after they keyed up, so stations waiting
+for the same gap each pick a random **slot one frame long** (2 slots on a
+normal frequency, one per active station when busy, twice that when congested,
+max 8): two stations collide only if they draw the same slot. A line counts
+its slot down only while the frequency is clear and keeps its count when
+someone keys up (like Wi-Fi), so a line that has waited long goes next and
+never starves behind newer lines. No station's share drops below half a fair
+share, so a station that hears more (and judges the frequency busier) is not
+squeezed out by those that hear less. On a quiet frequency it
+leaves at once; own lines still go back to back.
+
+Like an operator listening: once the others have been silent for 10 s, held
+lines simply go. A held line shows grayed with *⏳ waiting*, the status line
+says the frequency is busy and how many lines wait, and **Esc** on an empty
+input takes the last held line back. Emergency mesh traffic and the QRT are
+never held; lost-line recovery waits behind held chat lines. Tests: `pace`
+(held during outside traffic, released when it clears, a line taken back never
+sent), `pacenorm` (quiet frequency: nothing held) and `lbt` (a line pressed while
+another station is on the air waits for it to finish).
+
+**Radios that can't send long frames.** Waiting lines share a frame up to 250
+bytes by default — fine for a rig on a Digirig or USB. Some built-in or
+Bluetooth KISS TNCs in handhelds lose long frames; give that station a lower
+limit from its mode or radio profile: `Mesh25 --max-frame 120` (or
+`MESH25_MAX_FRAME=120`, 80–250). It then only shares a frame while it stays
+under that size; nothing else changes.
+
+**Flag day:** v1.1 still reads plain v1.0 chat (no gap detection for those
+stations). v1.0 stations show the new header as raw text, so every station on a
+net should run v1.1.
+
+`test/build-loop.sh` covers it with deliberate RF losses: `gap` (author fills a
+hole), `gap3p` (author gone, a third station answers), `lost` (gives up after 3),
+`qrt` (QRT reveals a lost last line), `dmgap` (direct messages), `shared` (two
+stations miss the same line → one request on the air).
+
 ## Scripted drills (DEV builds only)
 
 **Excluded from production builds at the build level.** `./build.sh` produces a

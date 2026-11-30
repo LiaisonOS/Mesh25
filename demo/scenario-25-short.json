@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "title": "Mesh25 2.5 short - relays, hop ACK, traceroute, range test (~10 min)",
+  "author": "Sylvain Deguire (VA2OPS)",
+  "notes": [
+    "SHORT version of scenario-25-final.json: one beacon round, room relay, DM through a base,",
+    "traceroute, 3 range pings. No route-health part (no radio to turn off).",
+    "Same 5 stations, same deaf lists. Load on all 5 (Shift+Ctrl+L), ROLL VA2OPS-1 only.",
+    "Nothing starts before VA2OPS-1 says [S1] on CQ.",
+    "Logs: ~/.local/share/liaisonos/mesh25/scenario-<call>.log - mesh25-drill-collect.sh copies them to the key."
+  ],
+  "room": "CQ",
+  "abort_phrase": "STOP NET",
+  "limits": {
+    "max_tx_per_station_per_minute": 4,
+    "cue_timeout_seconds": 600
+  },
+  "cast": [
+    {
+      "station": "VA2OPS-1",
+      "role": "Roof base 1 - ROLL THIS ONE. Beacons, relays."
+    },
+    {
+      "station": "VA2OPS-2",
+      "role": "Roof base 2 - beacons, relays."
+    },
+    {
+      "station": "VA2GWM",
+      "role": "HT 1 - opens the net, DMs VE2GWM, traceroute, route health."
+    },
+    {
+      "station": "VE2GWM",
+      "role": "HT 2 - answers, range test pings (walk/drive away if you can)."
+    },
+    {
+      "station": "VA2OPS-3",
+      "role": "HT 3 - answers, then goes QRT (radio OFF) for route health."
+    }
+  ],
+  "scenes": [
+    {
+      "scene": 1,
+      "name": "Beacons - everyone learns who hears whom (two rounds)",
+      "cues": [
+        {
+          "id": "s1go",
+          "station": "VA2OPS-1",
+          "note": "ROLL THIS ONE. Everyone else waits for this exact line.",
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "[S1] VA2OPS-1 starting the 2.5 drill - beacons follow."
+          }
+        },
+        {
+          "id": "s1b1",
+          "station": "VA2OPS-1",
+          "delay_ms": 3000,
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          }
+        },
+        {
+          "id": "s1b2",
+          "station": "VA2OPS-2",
+          "expect": {
+            "event": "rx",
+            "contains": "[S1] VA2OPS-1 starting"
+          },
+          "delay_ms": 5000,
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          }
+        },
+        {
+          "id": "s1b3",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "contains": "[S1] VA2OPS-1 starting"
+          },
+          "delay_ms": 10000,
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          }
+        },
+        {
+          "id": "s1b4",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "contains": "[S1] VA2OPS-1 starting"
+          },
+          "delay_ms": 15000,
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          }
+        },
+        {
+          "id": "s1b5",
+          "station": "VA2OPS-3",
+          "expect": {
+            "event": "rx",
+            "contains": "[S1] VA2OPS-1 starting"
+          },
+          "delay_ms": 20000,
+          "action": {
+            "type": "beacon",
+            "action": "once"
+          }
+        }
+      ]
+    },
+    {
+      "scene": 2,
+      "name": "Room relay - the HTs talk on CQ through the bases",
+      "cues": [
+        {
+          "id": "s2a",
+          "station": "VA2GWM",
+          "note": "15 s after its beacon. VE2GWM and VA2OPS-3 cannot hear this directly: one base passes it on.",
+          "delay_ms": 15000,
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "[S2] VA2GWM on the HT, QRV on CQ. Who copies me?"
+          }
+        },
+        {
+          "id": "s2b",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "[S2]"
+          },
+          "delay_ms": 4000,
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "[S2] VE2GWM copies VA2GWM through a base. Good morning."
+          }
+        },
+        {
+          "id": "s2c",
+          "station": "VA2OPS-3",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "[S2]"
+          },
+          "delay_ms": 4000,
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "[S2] VA2OPS-3 copies you both, all through the roof stations."
+          }
+        }
+      ]
+    },
+    {
+      "scene": 3,
+      "name": "DM through a relay - hop ACK, delivery ACK",
+      "cues": [
+        {
+          "id": "s3a",
+          "station": "VA2GWM",
+          "note": "Opens a talk with VE2GWM: the way is picked from what was learned (a base).",
+          "expect": {
+            "event": "rx",
+            "contains": "[S2] VA2OPS-3 copies"
+          },
+          "delay_ms": 6000,
+          "action": {
+            "type": "tx",
+            "to": "VE2GWM",
+            "text": "[S3] Private to VE2GWM: do you copy this DM? Please confirm."
+          }
+        },
+        {
+          "id": "s3b",
+          "station": "VE2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "[S3]"
+          },
+          "delay_ms": 5000,
+          "action": {
+            "type": "tx",
+            "to": "VA2GWM",
+            "text": "[S3] Copied your DM fine. Replying the same way."
+          }
+        }
+      ]
+    },
+    {
+      "scene": 4,
+      "name": "Traceroute VA2GWM -> VA2OPS-3",
+      "cues": [
+        {
+          "id": "s4a",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "from": "VE2GWM",
+            "contains": "[S3] Copied"
+          },
+          "delay_ms": 8000,
+          "action": {
+            "type": "trace",
+            "target": "VA2OPS-3"
+          }
+        },
+        {
+          "id": "s4b",
+          "station": "VA2OPS-3",
+          "expect": {
+            "event": "trace-answered",
+            "from": "VA2GWM"
+          },
+          "delay_ms": 6000,
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "[S4] VA2OPS-3 answered the traceroute from VA2GWM."
+          }
+        },
+        {
+          "id": "s4c",
+          "station": "VA2GWM",
+          "expect": {
+            "event": "rx",
+            "contains": "[S4] VA2OPS-3 answered"
+          },
+          "delay_ms": 4000,
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "[S4] Traceroute done, see my window. VE2GWM, range test please."
+          }
+        }
+      ]
+    },
+    {
+      "scene": 5,
+      "name": "Range test - VE2GWM sends 3 pings, 20 s apart",
+      "cues": [
+        {
+          "id": "s5a",
+          "station": "VE2GWM",
+          "note": "3 pings, 20 s apart. Walk away during them if you can.",
+          "expect": {
+            "event": "rx",
+            "from": "VA2GWM",
+            "contains": "[S4] Traceroute done"
+          },
+          "delay_ms": 6000,
+          "action": {
+            "type": "range-ping",
+            "run": "S5",
+            "n": 1,
+            "of": 3
+          }
+        },
+        {
+          "id": "s5b",
+          "station": "VE2GWM",
+          "delay_ms": 20000,
+          "action": {
+            "type": "range-ping",
+            "run": "S5",
+            "n": 2,
+            "of": 3
+          }
+        },
+        {
+          "id": "s5c",
+          "station": "VE2GWM",
+          "delay_ms": 20000,
+          "action": {
+            "type": "range-ping",
+            "run": "S5",
+            "n": 3,
+            "of": 3
+          }
+        },
+        {
+          "id": "s5f",
+          "station": "VE2GWM",
+          "delay_ms": 8000,
+          "action": {
+            "type": "tx",
+            "to": "CQ",
+            "text": "[S5] Range test done, 3 pings sent. End of the short 2.5 drill, thanks all. 73"
+          }
+        }
+      ]
+    }
+  ]
+}

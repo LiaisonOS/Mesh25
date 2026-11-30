@@ -8,8 +8,8 @@ CONFIG  += c++17
 INCLUDEPATH += engine app
 
 # GUI (carried over from QtChattervox, backend swapped for the in-process engine)
-SOURCES += app/main.cpp app/MainWindow.cpp app/MailWindow.cpp app/NetMapWindow.cpp
-HEADERS += app/MainWindow.h app/MailWindow.h app/NetMapWindow.h app/Geo.h app/WindowMemory.h
+SOURCES += app/main.cpp app/MainWindow.cpp app/MailWindow.cpp app/NetMapWindow.cpp app/RangeTestWindow.cpp
+HEADERS += app/MainWindow.h app/MailWindow.h app/NetMapWindow.h app/RangeTestWindow.h app/Geo.h app/WindowMemory.h app/ChatOrder.h
 
 # Native engine (no Node, no bridge)
 SOURCES += engine/Crypto.cpp engine/Compression.cpp engine/Packet.cpp \
@@ -32,6 +32,8 @@ drill {
     DEFINES += MESH25_DRILL
     SOURCES += engine/ScenarioRunner.cpp
     HEADERS += engine/ScenarioRunner.h
+    # ./build.sh --drill --nobeacons : no automatic beacons (recorded drills)
+    nobeacons: DEFINES += MESH25_NOBEACONS
 }
 
 LIBS += -lssl -lcrypto -lz

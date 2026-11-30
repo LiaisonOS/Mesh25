@@ -59,7 +59,46 @@ private:
 
     // --- receive path ---
     void processMessage(const QString &fromStr, const QString &toCall,
-                        const QString &message, const QString &verification);
+                        const QString &message, const QString &verification,
+                        const QByteArray &info);
+
+    // --- numbered chat + gap recovery + QRT ---
+    struct ChatHdr { QString origin, room, day; int seq = 0; QString text; qint64 sentMs = 0; };
+    static bool parseChat(const QString &msg, ChatHdr &h);
+    static QString todayUtc();                       // sender's UTC date, "MMDD"
+    int  nextSeq(const QString &room);
+    void loadSeq();
+    void saveSeq() const;
+    void holdFrame(const QString &mkey, const QByteArray &info);
+    void handleChat(const QString &fromStr, const QString &toCall, const ChatHdr &h,
+                    const QByteArray &info, const QString &verification);
+    void noteMissing(const QString &skey, int seq, int beforeSeq, bool urgent);
+    void armRequest(const QString &skey, int delayMs);
+    void sendRequest(const QString &skey);
+    void handleRequest(const QString &fromStr, const QString &toCall, const QString &body);
+    void handleRequestEntry(const QString &toCall, const QString &entry);
+    QList<int> dueSeqs(const QString &skey);         // numbers to ask for now (gives up the rest)
+    void handleQrt(const QString &fromStr, const QString &body);
+    void sendQrt();
+    int    channelLoad();                    // frames heard in the last minute
+    int    scaled(int ms);                   // a recovery delay, stretched when busy
+
+    // --- pacing: slow down by design when the frequency gets busy ---
+    enum class Chan { Normal, Busy, Congested };
+    static int airMs(int infoBytes);          // estimated time on the air for a frame
+    void   noteAir(int infoBytes, bool own, bool chat);
+    double occupancy();                       // share of the window someone transmitted
+    int    holesPerMin();                     // lines detected missing, last minute
+    int    activeStations() const;            // heard in the last 2 minutes
+    int    budgetMs();                        // own chat air allowed per window right now
+    int    ownChatAirMs();                    // own chat air used in the window
+    void   evaluateChannel();                 // state + slower/faster, every few seconds
+    void   emitChannel();
+    QString chanName() const;
+    void   sendChatNow(const QString &to, const QString &text, const QString &qid, qint64 queuedAt);
+    QByteArray buildFrame(const QString &payload) const;   // Mesh25 packet, signed unless a request
+    void   markOnAir(const QByteArray &info);               // every line in a frame we sent
+    void   pumpOutbox();
 
     // --- mesh ---
     QString buildMesh(const QString &id, int ttl, const QString &prio,
@@ -73,6 +112,24 @@ private:
     // --- beacons ---
     void sendBeacon();
     void scheduleBeacon(int delayMs);
+    qint64 m_lastBeaconTs = 0;               // our last beacon went out
+    QSet<QString> m_lastBeaconNeigh;         // the neighbours it listed
+    // Each station's last beacon: who it hears (route learning + room relay).
+    struct HeardList { qint64 ts = 0; QStringList calls; QString grid; };
+    QHash<QString, HeardList> m_beaconHeard; // station (upper) -> its beaconed neighbours
+    // Room relay for a hidden station: a room line heard directly from its
+    // author is passed on (exact frame) when a station that hears US does not
+    // hear the author (from the beacons). One copy: a copy heard first cancels.
+    struct Trace { QString target; qint64 sentAt = 0; };
+    QHash<QString, Trace> m_traces;          // traceroute id -> what we asked
+    QHash<QString, qint64> m_roomRelayAt;    // line "origin|room|day|seq" -> when we planned it
+    bool needsRoomRelay(const QString &origin) const;
+    // Relay order by location: among the stations that hear origin, the one
+    // farthest from it goes first (its copy covers the most new ground).
+    // Returns our rank (0 = first), or -1 when our grid or origin's is unknown;
+    // *ranked = how many stations could be ranked.
+    int relayRank(const QString &origin, int *ranked = nullptr) const;
+    void planRoomRelay(const QString &mkey, const QString &room, const QByteArray &info, const QString &origin);
     void startBeaconIfQueued();
     int  beaconIntervalMs();
     int  beaconSlotDelayMs() const;
@@ -90,6 +147,16 @@ private:
     QString myAddr() const;                      // "CALL" or "CALL-SSID"
     bool    isMeAddr(const QString &dest) const; // AX.25 dest addresses us (call+ssid)
     static QString baseOf(const QString &call);  // strip SSID, upper
+public:
+    // Learned route from this station to dest: the relays in order (empty =
+    // heard directly), or ok=false when no chain of fresh links leads there.
+    // A link seen in the right direction is CONFIRMED; the reverse of a link
+    // only seen the other way is ASSUMED (same-frequency links are almost
+    // always two-way). Confirmed links are preferred; *confirmed tells whether
+    // the whole route is confirmed.
+    QStringList routeTo(const QString &dest, bool *ok = nullptr, bool *confirmed = nullptr) const;
+    QVariantMap routesSnapshot() const;          // links + routes, for the Routes view
+private:
     static int     ssidOf(const QString &call);
     static QString randId(const QString &prefix = QString());
     qint64  now() const { return QDateTime::currentMSecsSinceEpoch(); }
@@ -113,6 +180,18 @@ private:
 
     QSet<QString>          m_joined;          // rooms (CQ always)
     QHash<QString, qint64> m_heard;           // base callsign -> last-heard ms
+    bool m_sentChat = false;                  // a numbered line went out this session (QRT has news)
+
+    // Route learning (PLAN-routing.md, step 1 - passive, nothing new on the
+    // air). DIRECTED links: "A>B" = B received a frame A transmitted. Links
+    // can be one-way (cross-band digipeater, strong station vs weak HT), so
+    // a route is only computed over links seen in the right direction.
+    struct LinkInfo { qint64 last = 0; int count = 0; int fails = 0; };   // fails: DMs lost over it since last seen working
+    QHash<QString, LinkInfo> m_links;         // "FROM>TO" (full addresses, upper)
+    void noteLink(const QString &from, const QString &to);
+    void noteLinkFail(const QString &from, const QString &to, const QString &why);   // route health
+    void learnFromMesh(const QString &origin, const QStringList &path, const QString &heardFrom);
+    void learnForward(const QString &dest, const QString &relays);   // from an ACK's path
     qint64                 m_lastHeardTs = 0; // channel-quiet tracking
 
     // pacing / TX budget
@@ -128,6 +207,7 @@ private:
 
     // key exchange: throttle auto key-requests per callsign
     QHash<QString, qint64> m_keyRequested;
+    QHash<QString, QStringList> m_keyFor;   // key we were asked to fetch -> who asked (we relay it)
     QSet<QString> m_gossiped;   // "dest>keyCall" pairs already relayed (avoid storms)
 
     // beacons
@@ -144,4 +224,69 @@ private:
     bool          m_parkingEnabled = false;
     QTimer       *m_parkAnnounceTimer = nullptr;
     QHash<QString, qint64> m_lastPushed;   // parked id -> last proactive-push ms (throttle)
+
+    // numbered chat — our own counters: room/DM -> last number sent on m_seqDay
+    QString             m_seqDay;
+    QHash<QString, int> m_seq;
+    // what we heard from each station, per room and day ("origin|room|day")
+    struct Stream {
+        QString origin, room, day, channel, kind;
+        int baseline = 0, highest = 0;
+        QSet<int> got;
+        QHash<int, int> missing;        // seq -> requests actually transmitted for it
+        QHash<int, qint64> since;       // seq -> when the hole was noticed
+        QTimer *timer = nullptr;
+    };
+    QHash<QString, Stream> m_streams;
+    // original frames (signature intact) so we can answer a request: "origin|room|day|seq"
+    struct Held { QByteArray info; qint64 ts; };
+    QHash<QString, Held>   m_held;
+    QHash<QString, qint64> m_lastOnAir;  // "origin|room|day|seq" -> last time it was on the air
+    QSet<QString>          m_answering;  // resends we have scheduled
+    QHash<QString, qint64> m_qrtSeen;    // station -> when its QRT was reported
+    QList<qint64>          m_rxTimes;    // when each frame was heard (last minute)
+
+    // pacing state
+    struct AirRec { qint64 ts; int ms; bool own; bool chat; };
+    QList<AirRec>  m_air;                 // every frame on the air, last window
+    QList<qint64>  m_holes;               // when each hole was noticed
+    Chan    m_chan = Chan::Normal;
+    int     m_allowMs = 0;                // own chat air per window (self-paced)
+    qint64  m_ownAirEnd = 0;              // our last frame is on the air until then
+    qint64  m_lastCut = 0;                // last time our share was halved
+    int     m_maxFrame = 250;             // largest frame this station's radio/TNC sends well
+    QTimer *m_chanTimer = nullptr;
+    QTimer *m_outTimer = nullptr;
+    struct Queued { QString qid, to, text; qint64 at; int jitterMs = 0; int idleMs = 0; };
+    void   sendChatLines(const QList<Queued> &lines);       // one frame, one signature
+    QList<Queued>  m_outbox;              // chat lines held until the frequency clears
+
+    // One-on-one (DM) delivery: every DM line is ACKed by the receiver; no
+    // ACK in time -> the same line (same number, same signed frame) is sent
+    // again, up to DM_MAX_RETRIES times, then reported not delivered. A DM
+    // reached through a relay goes TO the relay, which forwards the exact
+    // frame; the ACK comes back the same way, through the relay.
+    QHash<QString, QString> m_dmVia;      // DM room (target) -> relay to send through
+    struct DmPend { QString room, day, via; int seq = 0; int tries = 0; QTimer *timer = nullptr;
+                    QTimer *hopTimer = nullptr; bool hopSeen = false; };   // via a relay: did it pass it on?
+    QHash<QString, DmPend> m_dmPend;      // "room|day|seq" -> waiting for its ACK
+    void armDmTimer(const QString &key);
+    void armHopTimer(const QString &key);   // implicit hop ACK: the relay must be heard passing it on
+    void dmTimeout(const QString &key);
+    // ACKs we owe, gathered for a moment so lines of one frame share one ACK.
+    QHash<QString, QList<int>> m_ackOwed; // "origin|room|day|via" -> numbers
+    QTimer *m_ackTimer = nullptr;
+    void owe(const QString &origin, const QString &room, const QString &day, const QString &via, int seq);
+    void flushAcks();
+#ifdef MESH25_DRILL
+    int m_dropPct = -1;                  // stress tests: % of incoming chat discarded
+    // Route tests on a bench where every radio hears every other: frames
+    // transmitted DIRECTLY by these stations are ignored, as if out of range
+    // (copies relayed by someone else still get through). From MESH25_DEAF
+    // ("CALL,CALL-1") or ~/.local/share/liaisonos/mesh25/drill-deaf.txt (one
+    // per line); a call without SSID matches all its SSIDs.
+    QStringList m_deaf;
+    bool        m_deafLoaded = false;
+    bool        isDeafTo(const QString &source);
+#endif
 };

@@ -32,6 +32,20 @@ public:
                      const QString &verification, qint64 ts,
                      const QString &parkedVia = QString());
     void markAcked(const QString &id);                 // a Sent item was delivered
+    // A mail sent without the Compose window (a scripted drill): file it in
+    // Sent so it shows, gets its delivery mark and is retried like any other.
+    void recordSent(const QString &to, const QString &id, const QString &subject,
+                    const QString &body, bool mesh);
+#ifdef MESH25_DRILL
+    // Scripted drills, acted on screen for a recording: Compose opens, the
+    // fields are typed, Send is clicked. For a reply ("Re: ...") the received
+    // mail is first selected in the Inbox, then Compose opens addressed to it.
+    void scriptedSend(const QString &to, const QString &subject, const QString &body);
+    void revealNewestInbox();    // a mail just arrived: Inbox forward, open it
+    // The scenario is over for this station: once our last mail shows
+    // delivered, finish on the Inbox with the newest received mail open.
+    void endInInboxAfterDelivery();
+#endif
     void openCompose(const QString &to = QString());   // from the main window's menu
     int  unreadCount() const;
     // Known stations the operator can pin as a mesh relay (roster callsigns).
@@ -79,6 +93,13 @@ private:
                                // inbox: the host it was parked via (if any)
         QString parkHost;      // sent: parked at this mailbox station (store-and-forward)
     };
+#ifdef MESH25_DRILL
+    struct Script { bool on = false; bool typeTo = false; QString to, subject, body; };
+    Script m_script;                 // consumed by the next openCompose()
+    QString m_lastScriptedId;        // the last mail a drill sent from here
+    bool    m_endPending = false;    // finish on the Inbox once it is delivered
+    bool    m_scriptBusy = false;    // a scripted mail is being typed / sent
+#endif
     void load();
     void save();
     void refresh();

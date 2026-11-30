@@ -39,6 +39,8 @@ public:
         QStringList neighbors;   // stations this node can hear
         qint64      lastHeard = 0;
         bool        me = false;
+        bool        twoHop = false;  // not heard by us: known from a neighbour's beacon
+        QStringList via;             // ...these stations hear it
     };
 
     explicit NetMapWindow(QWidget *parent = nullptr);

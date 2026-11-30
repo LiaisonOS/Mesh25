@@ -7,9 +7,11 @@
 //
 
 #include "MainWindow.h"
+#include "ChatOrder.h"
 #include "WindowMemory.h"
 #include "MailWindow.h"
 #include "NetMapWindow.h"
+#include "RangeTestWindow.h"
 #include "Geo.h"
 #include "MeshEngine.h"
 #ifdef MESH25_DRILL
@@ -29,6 +31,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QFrame>
 #include <QTabWidget>
 #include <QTabBar>
 #include <QTextEdit>
@@ -45,6 +48,7 @@
 #include <QColorDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QListWidgetItem>
 #include <QMenuBar>
 #include <QMenu>
@@ -117,6 +121,38 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
                            "manual = the grid in your operator profile.");
     root->addWidget(m_gpsLabel);
 
+    m_kissBar = new QFrame(central);
+    m_kissBar->setStyleSheet("QFrame { background:#5c1a1a; border:1px solid #cc4444; border-radius:4px; }"
+                             "QLabel { color:#ffd6d6; border:none; }");
+    QHBoxLayout *kissLay = new QHBoxLayout(m_kissBar);
+    kissLay->setContentsMargins(8, 4, 8, 4);
+    m_kissLbl = new QLabel(m_kissBar);
+    m_kissLbl->setWordWrap(true);
+    QPushButton *kissBtn = new QPushButton("🔌 Reconnect", m_kissBar);
+    kissBtn->setToolTip("Close the KISS link and open it again (no need to restart Mesh25)");
+    kissBtn->setStyleSheet("QPushButton { background:#FFA500; color:#1a1a1a; font-weight:bold; padding:4px 14px; }");
+    QPushButton *kissClose = new QPushButton("✕", m_kissBar);
+    kissClose->setToolTip("Hide this (a quiet frequency can be normal)");
+    kissClose->setFixedWidth(34);
+    kissLay->addWidget(m_kissLbl, 1);
+    kissLay->addWidget(kissBtn);
+    kissLay->addWidget(kissClose);
+    connect(kissClose, &QPushButton::clicked, this, [this]() {
+        m_kissWaitRadio = false;
+        if (m_kissHide) m_kissHide->stop();
+        m_kissBar->hide();
+    });
+    connect(kissBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_tnc) return;
+        m_kissLbl->setText(QString("Reconnecting to the KISS TNC (%1)…").arg(m_kissDevice));
+        appendSystem(activeChannelKey(), QString("Reconnecting the KISS TNC: %1").arg(m_kissDevice));
+        m_kissManual = true;
+        m_tnc->reconnect();
+        m_kissManual = false;
+    });
+    m_kissBar->hide();
+    root->addWidget(m_kissBar);
+
     m_tabs = new QTabWidget(central);
     m_tabs->setTabsClosable(true);
     m_tabs->setMovable(true);
@@ -162,6 +198,10 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
         const QString call = it->data(0, Qt::UserRole).toString();
         if (call.isEmpty() || call == m_me) return;
         QMenu m;
+        QAction *msg = m.addAction(QString("✉  Message %1…").arg(call), this, [this, call]() { openDmTo(call); });
+        QFont bf = msg->font(); bf.setBold(true); msg->setFont(bf);
+        m.addAction(QString("🛰  Traceroute to %1").arg(call), this, [this, call]() { openTrace(call); });
+        m.addSeparator();
         m.addAction(QString("🔐 Mark %1's key verified").arg(call), this, [this, call]() {
             QJsonObject c; c.insert("type", "key-verify"); c.insert("call", call); engineCommand(c);
         });
@@ -171,10 +211,12 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
         m.exec(m_roster->viewport()->mapToGlobal(p));
     });
     connect(m_roster, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem *it) {
+        if (it) m_collapsedByUser.remove(it->data(0, Qt::UserRole).toString());
         if (it) m_expanded.insert(it->data(0, Qt::UserRole).toString());
         fitRosterWidth();
     });
     connect(m_roster, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem *it) {
+        if (it) m_collapsedByUser.insert(it->data(0, Qt::UserRole).toString());
         if (it) m_expanded.remove(it->data(0, Qt::UserRole).toString());
         fitRosterWidth();
     });
@@ -327,11 +369,27 @@ void MainWindow::setupMenu()
     QAction *nm = net->addAction("Network map");
     nm->setShortcut(QKeySequence("Ctrl+N"));
     connect(nm, &QAction::triggered, this, &MainWindow::openNetworkMap);
-    QAction *mesh = net->addAction("Send via mesh…");
+    connect(net->addAction("Learned routes…"), &QAction::triggered, this, &MainWindow::openRoutes);
+    QAction *tr = net->addAction("Traceroute…");
+    tr->setShortcut(QKeySequence("Ctrl+T"));
+    connect(tr, &QAction::triggered, this, [this]() { openTrace(); });
+    connect(net->addAction("Range test…"), &QAction::triggered, this, [this]() {
+        RangeTestWindow *w = rangeWindow();
+        w->show(); w->raise(); w->activateWindow();
+    });
+    QAction *mesh = net->addAction("Send a message…");
     mesh->setShortcut(QKeySequence("Ctrl+Shift+M"));
     connect(mesh, &QAction::triggered, this, [this]() { sendMesh(false); });
     connect(net->addAction("Send URGENT via mesh… (Emergency)"), &QAction::triggered,
             this, [this]() { sendMesh(true); });
+    net->addSeparator();
+    connect(net->addAction("🔌 Reconnect KISS TNC"), &QAction::triggered, this, [this]() {
+        if (!m_tnc) return;
+        appendSystem(activeChannelKey(), QString("Reconnecting the KISS TNC: %1").arg(m_kissDevice));
+        m_kissManual = true;
+        m_tnc->reconnect();
+        m_kissManual = false;
+    });
 
 #ifdef MESH25_DRILL
     // Scripted drill: NO menu and no on-screen indicator anywhere. This window
@@ -360,34 +418,64 @@ void MainWindow::setupMenu()
 
 void MainWindow::sendMesh(bool urgent)
 {
-    bool ok = false;
-    QString dest = QInputDialog::getText(this, "Send via mesh",
-        "Destination station (routed over relays, up to 2 hops):",
-        QLineEdit::Normal, "", &ok).trimmed().toUpper();
-    if (!ok || dest.isEmpty()) return;
+    // One window: the station (known ones offered, typed ones accepted) and
+    // the message. Normal: it goes to that station's room, which picks the
+    // way (direct / via a relay / mesh). URGENT: flooded to everyone, as before.
+    QDialog dlg(this);
+    dlg.setWindowTitle(urgent ? "Send URGENT via mesh (Emergency)" : "Send a message");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QFormLayout *form = new QFormLayout();
+    QComboBox *to = new QComboBox(&dlg);
+    to->setEditable(true);
+    to->addItems(knownStations());
+    to->setCurrentText(isRoomTab(activeChannelKey()) ? QString() : activeChannelKey());
+    to->setMinimumWidth(220);
+    QLineEdit *msg = new QLineEdit(&dlg);
+    msg->setPlaceholderText("Message");
+    msg->setMinimumWidth(380);
+    form->addRow("Station:", to);
+    form->addRow("Message:", msg);
+    lay->addLayout(form);
+    QLabel *hint = new QLabel(urgent ? "URGENT: relayed by every station (Emergency lane)."
+                                     : "Opens the station's room; the way (direct, via a relay, or the mesh) "
+                                       "is chosen for you.", &dlg);
+    hint->setWordWrap(true);
+    hint->setStyleSheet("color: #888;");
+    lay->addWidget(hint);
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    bb->button(QDialogButtonBox::Ok)->setText(urgent ? "Send URGENT" : "Send");
+    lay->addWidget(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    msg->setFocus();
+    if (to->currentText().isEmpty()) to->setFocus();
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const QString dest = to->currentText().trimmed().toUpper();
+    const QString text = msg->text().trimmed();
     static const QRegularExpression re("^[A-Z0-9]{1,6}(-([0-9]|1[0-5]))?$");
     if (!re.match(dest).hasMatch()) {
-        appendSystem(activeChannelKey(), QString("Mesh: invalid callsign '%1'.").arg(dest));
+        appendSystem(activeChannelKey(), QString("Invalid callsign '%1'.").arg(dest));
         return;
     }
-    QString text = QInputDialog::getText(this, "Send via mesh",
-        QString("Message to %1 (routed):").arg(dest), QLineEdit::Normal, "", &ok).trimmed();
-    if (!ok || text.isEmpty()) return;
+    if (text.isEmpty()) return;
 
+    if (!urgent) {                         // the room: way chosen there
+        openDmTo(dest);
+        sendDmText(dest, text);
+        return;
+    }
     QJsonObject cmd;
     cmd.insert("type", "mesh");
     cmd.insert("dest", dest);
     cmd.insert("text", text);
-    if (urgent) cmd.insert("urgent", true);
+    cmd.insert("urgent", true);
     engineCommand(cmd);
-
-    // Show our own sent mesh message in a tab for the destination.
     ensureTab(dest, dest, /*closable=*/true);
-    const QString tag = urgent ? "via mesh · URGENT" : "via mesh";
     appendMessage(dest, m_me.isEmpty() ? "me" : m_me, text,
-                  QDateTime::currentDateTime().toString("HH:mm:ss") + " · " + tag, /*mine=*/true);
+                  QDateTime::currentDateTime().toString("HH:mm:ss") + " · via mesh · URGENT", /*mine=*/true);
     if (m_logs.contains(dest)) m_tabs->setCurrentWidget(m_logs.value(dest));
-    setStatus(QString("%1Mesh → %2 …").arg(urgent ? "⚠ URGENT " : "", dest), "#6cb6ff");
+    setStatus(QString("⚠ URGENT Mesh → %1 …").arg(dest), "#6cb6ff");
 }
 
 bool MainWindow::gpsFixFresh() const
@@ -525,6 +613,19 @@ void MainWindow::pushNetMap()
         if (Geo::gridToLatLon(n.grid, la, lo)) { n.hasPos = true; n.lat = la; n.lon = lo; }
         nodes.append(n);
     }
+    // The second hop: stations our neighbours hear (their beacons) that we do
+    // not hear ourselves - the net we are part of, not only our direct links.
+    QMap<QString, NetMapWindow::Node> hidden;
+    for (auto it = m_stations.constBegin(); it != m_stations.constEnd(); ++it)
+        for (const QString &nb : it.value().neighbors) {
+            if (nb.isEmpty() || nb == m_me || m_stations.contains(nb)) continue;
+            NetMapWindow::Node &h = hidden[nb];
+            h.call = nb;
+            h.twoHop = true;
+            if (!h.via.contains(it.key())) h.via << it.key();
+            h.lastHeard = qMax(h.lastHeard, it.value().lastHeard.toMSecsSinceEpoch());
+        }
+    for (const NetMapWindow::Node &h : hidden) nodes.append(h);
     m_netmap->setData(nodes);
 }
 
@@ -571,6 +672,29 @@ void MainWindow::openHelp()
         "<h2 style='color:%1;'>Mesh25 — Quick guide</h2>"
         "<p><i>Scroll down for the French version · Voir plus bas pour le français.</i></p>"
 
+        "<h3 style='color:%1;'>What's new in 1.1 (LiaisonOS 2.4.9)</h3>"
+        "<ul>"
+        "<li><b>No more silently lost lines.</b> Every line now carries a number for its "
+        "station and room (shown after the time: <i>13:25:42 · #67</i>). When one goes "
+        "missing you see <i>⋯ message #2 from VA2GWM missing — requesting…</i>; Mesh25 asks "
+        "for it on its own, and it drops into its place in <i>italics</i> with an orange "
+        "<b>late</b> mark. Any station that has it can resend it — the author's signature "
+        "still proves who wrote it.</li>"
+        "<li><b>SMA#n — the chat “say again”.</b> Someone asks in the room for your #67? Type "
+        "<b>SMA#67</b> (also SMA-67, SMA 67, a range SMA#60-67). The line goes out again; "
+        "stations that missed it fill it in, the others ignore it. <b>SMA#67 VA2GWM</b> "
+        "sends VA2GWM's line from the copy you hold.</li>"
+        "<li><b>QRT on close.</b> Closing Mesh25 (or stopping its mode) signs you off on the "
+        "air: others see <i>VA2OPS QRT 14:32</i> in your rooms and your call grays out in "
+        "their roster.</li>"
+        "<li><b>A busy frequency slows down by itself.</b> Mesh25 listens before it talks, "
+        "holds your line when the frequency is busy (<i>⏳ waiting</i>), sends it at a clear "
+        "moment, shares the air fairly with the other stations, and speeds up again when it "
+        "calms down. Several waiting lines can leave together in one frame.</li>"
+        "<li><b>Flag day:</b> every station on a net must run Mesh25 1.1 — a 1.0 station "
+        "shows the new line numbers as raw text.</li>"
+        "</ul>"
+
         "<h3 style='color:%1;'>Getting started</h3>"
         "<ul>"
         "<li><b>Callsign:</b> read from your LiaisonOS operator profile. Set a grid "
@@ -584,6 +708,25 @@ void MainWindow::openHelp()
         "<h3 style='color:%1;'>Chat</h3>"
         "<p>The <b>CQ</b> tab is the open room; double-click a station (roster or map) to "
         "open a direct tab. Signed messages show a verification badge.</p>"
+        "<ul>"
+        "<li><b>Line numbers:</b> each line shows its number after the time (<i>#67</i>). "
+        "Numbers count per station and per room, carry on across restarts, and start again "
+        "at #1 at 00:00 UTC.</li>"
+        "<li><b>Missing / late:</b> a gray <i>⋯ missing — requesting…</i> line marks a hole; "
+        "the line takes its place when it arrives (<i>italics</i>, orange <b>late</b>, with "
+        "the time it was said). After 3 unanswered requests it shows <i>✗ not "
+        "received</i>.</li>"
+        "<li><b>SMA#n:</b> type <b>SMA#67</b> to send your line #67 to the room again — the "
+        "“say again” of chat. Nothing is resent unless someone asks.</li>"
+        "<li><b>⏳ waiting:</b> on a busy frequency your line is held until a clear moment; "
+        "the status bar says how many lines wait. <b>Esc</b> on an empty input takes the "
+        "last one back. A line typed right after someone else's may wait 2–4 seconds — "
+        "that's Mesh25 letting the other station finish.</li>"
+        "<li><b>QRT:</b> a station that closed Mesh25 shows <i>CALL QRT hh:mm</i> and is "
+        "grayed in the roster until it is heard again.</li>"
+        "<li><b>Up / Down</b> in the input recalls your previous lines in that room; typing "
+        "anywhere in the window goes to the input.</li>"
+        "</ul>"
 
         "<h3 style='color:%1;'>Beacons = your location</h3>"
         "<p>A beacon broadcasts your grid + the stations you hear. <b>Beacon now</b> "
@@ -599,15 +742,30 @@ void MainWindow::openHelp()
         "<li><b>Act as a mailbox station</b> to hold mail for others.</li>"
         "</ul>"
 
-        "<h3 style='color:%1;'>Mesh send &amp; Pathfinder</h3>"
-        "<p><b>Send via mesh</b> (Ctrl+Shift+M) routes a message up to 2 hops over relays; "
-        "the URGENT option bypasses pacing for emergencies. <b>Pathfinder</b> (Ctrl+F) finds "
+        "<h3 style='color:%1;'>Messages to a station, relays &amp; Pathfinder</h3>"
+        "<p>Right-click a station on the left and pick <b>Message…</b> (or double-click it), or use "
+        "<b>Network ▸ Send a message…</b> (Ctrl+Shift+M): its room opens, ready to type. Each message "
+        "takes the best way known: <b>direct</b> when that station is known to hear you, "
+        "<b>via a relay</b> when it is reached through one, or the <b>mesh</b> when no way is known yet. "
+        "Every line says which way it went, and shows ⏳ until the station confirms it "
+        "(✓ delivered); without a confirmation it is resent up to 3 times. "
+        "<b>Send URGENT</b> floods it to every station (Emergency). <b>Pathfinder</b> (Ctrl+F) asks "
         "who can relay to a station you can't hear directly.</p>"
+
+        "<h3 style='color:%1;'>Traceroute, range test, route health</h3>"
+        "<p><b>Traceroute</b> (Ctrl+T, or right-click a station) shows the way to a station and the "
+        "way back — they can differ. <b>Range test</b> sends numbered pings with your position "
+        "(GPS when there is a fix); every station lists which ones it heard and how far you were, "
+        "and logs them to <i>~/.local/share/liaisonos/mesh25/rangetest.csv</i>. "
+        "<b>Route health</b>: when messages through a hop are not delivered twice, that hop is left "
+        "out of the routes until it is seen working again (Learned routes ▸ Health).</p>"
 
         "<h3 style='color:%1;'>Network map</h3>"
         "<p>Who-hears-whom (A→B: A hears B). Drag nodes, wheel to zoom, <b>Re-layout</b> to "
-        "auto-spread. <b>Right-click a node</b>: Chat, Mail, QRZ lookup, or Map (Map needs a "
-        "beacon-supplied grid).</p>"
+        "auto-spread. <b>Right-click a node</b> to chat or mail; click a station for the "
+        "operator's name and location from the on-board callsign database. <b>Map</b> draws "
+        "an offline basemap and <b>Tiles</b> picks the installed region — no internet "
+        "needed.</p>"
 
         "<h3 style='color:%1;'>Keys</h3>"
         "<p>Keys are public — they authenticate a callsign, they don't hide the message. "
@@ -618,6 +776,30 @@ void MainWindow::openHelp()
         "<hr>"
 
         "<h2 style='color:%1;'>Mesh25 — Guide rapide</h2>"
+
+        "<h3 style='color:%1;'>Nouveautés de la 1.1 (LiaisonOS 2.4.9)</h3>"
+        "<ul>"
+        "<li><b>Fini les lignes perdues en silence.</b> Chaque ligne porte maintenant un "
+        "numéro par station et par salon (affiché après l'heure : <i>13:25:42 · #67</i>). "
+        "Quand une ligne manque, vous voyez <i>⋯ message #2 from VA2GWM missing — "
+        "requesting…</i> ; Mesh25 la redemande tout seul et elle reprend sa place en "
+        "<i>italique</i> avec la mention orange <b>late</b>. Toute station qui l'a peut la "
+        "renvoyer — la signature de l'auteur prouve toujours qui l'a écrite.</li>"
+        "<li><b>SMA#n — le « répétez » du clavardage.</b> On vous demande votre #67 dans le "
+        "salon ? Tapez <b>SMA#67</b> (aussi SMA-67, SMA 67, une plage SMA#60-67). La ligne "
+        "repart ; les stations qui l'ont manquée la complètent, les autres l'ignorent. "
+        "<b>SMA#67 VA2GWM</b> renvoie la ligne de VA2GWM à partir de votre copie.</li>"
+        "<li><b>QRT à la fermeture.</b> Fermer Mesh25 (ou arrêter son mode) vous annonce "
+        "QRT sur les ondes : les autres voient <i>VA2OPS QRT 14:32</i> dans vos salons et "
+        "votre indicatif passe au gris dans leur liste.</li>"
+        "<li><b>Une fréquence chargée ralentit d'elle-même.</b> Mesh25 écoute avant de "
+        "parler, retient votre ligne quand la fréquence est occupée (<i>⏳ waiting</i>), "
+        "l'envoie dans un moment libre, partage les ondes équitablement avec les autres "
+        "stations et reprend son rythme quand ça se calme. Plusieurs lignes en attente "
+        "peuvent partir ensemble dans une seule trame.</li>"
+        "<li><b>Jour J :</b> toutes les stations d'un réseau doivent rouler Mesh25 1.1 — une "
+        "station 1.0 affiche les nouveaux numéros de ligne en texte brut.</li>"
+        "</ul>"
 
         "<h3 style='color:%1;'>Pour commencer</h3>"
         "<ul>"
@@ -634,6 +816,25 @@ void MainWindow::openHelp()
         "<p>L'onglet <b>CQ</b> est le salon ouvert ; double-cliquez une station (liste ou "
         "carte) pour ouvrir un onglet direct. Les messages signés affichent un insigne de "
         "vérification.</p>"
+        "<ul>"
+        "<li><b>Numéros de ligne :</b> chaque ligne affiche son numéro après l'heure "
+        "(<i>#67</i>). Les numéros comptent par station et par salon, continuent d'un "
+        "redémarrage à l'autre et repartent à #1 à 00 h 00 UTC.</li>"
+        "<li><b>Manquante / en retard :</b> une ligne grise <i>⋯ missing — requesting…</i> "
+        "marque un trou ; la ligne prend sa place à son arrivée (<i>italique</i>, mention "
+        "orange <b>late</b>, avec l'heure où elle a été dite). Après 3 demandes sans réponse, "
+        "elle affiche <i>✗ not received</i>.</li>"
+        "<li><b>SMA#n :</b> tapez <b>SMA#67</b> pour renvoyer votre ligne #67 au salon — le "
+        "« répétez » du clavardage. Rien n'est renvoyé si personne ne le demande.</li>"
+        "<li><b>⏳ waiting :</b> sur une fréquence chargée, votre ligne attend un moment "
+        "libre ; la barre d'état indique combien de lignes attendent. <b>Échap</b> dans un "
+        "champ vide reprend la dernière. Une ligne tapée juste après celle d'un autre peut "
+        "attendre 2 à 4 secondes — Mesh25 laisse l'autre station terminer.</li>"
+        "<li><b>QRT :</b> une station qui a fermé Mesh25 affiche <i>CALL QRT hh:mm</i> et "
+        "reste grisée dans la liste jusqu'à ce qu'on l'entende de nouveau.</li>"
+        "<li><b>Haut / Bas</b> dans le champ de saisie rappelle vos lignes précédentes de ce "
+        "salon ; taper n'importe où dans la fenêtre écrit dans le champ.</li>"
+        "</ul>"
 
         "<h3 style='color:%1;'>Balises = votre position</h3>"
         "<p>Une balise diffuse votre locator et les stations que vous entendez. <b>Beacon "
@@ -651,16 +852,30 @@ void MainWindow::openHelp()
         "<li><b>Agir comme station boîte-aux-lettres</b> pour retenir le courriel des autres.</li>"
         "</ul>"
 
-        "<h3 style='color:%1;'>Envoi mesh et Pathfinder</h3>"
-        "<p><b>Send via mesh</b> (Ctrl+Maj+M) achemine un message sur un maximum de 2 sauts "
-        "via des relais ; l'option URGENT contourne la temporisation en situation d'urgence. "
-        "<b>Pathfinder</b> (Ctrl+F) trouve qui peut relayer vers une station hors de portée "
-        "directe.</p>"
+        "<h3 style='color:%1;'>Messages à une station, relais et Pathfinder</h3>"
+        "<p>Clic droit sur une station à gauche puis <b>Message…</b> (ou double-clic), ou "
+        "<b>Network ▸ Send a message…</b> (Ctrl+Maj+M) : son salon s'ouvre, prêt à écrire. Chaque "
+        "message prend le meilleur chemin connu : <b>direct</b> quand on sait que cette station vous "
+        "entend, <b>par un relais</b> quand elle est jointe à travers lui, ou le <b>mesh</b> quand "
+        "aucun chemin n'est encore connu. Chaque ligne indique son chemin et affiche ⏳ jusqu'à la "
+        "confirmation de la station (✓ livré) ; sans confirmation, elle est renvoyée jusqu'à 3 fois. "
+        "<b>Send URGENT</b> la diffuse par toutes les stations (urgence). <b>Pathfinder</b> (Ctrl+F) "
+        "demande qui peut relayer vers une station hors de portée directe.</p>"
+
+        "<h3 style='color:%1;'>Traceroute, test de portée, santé des routes</h3>"
+        "<p><b>Traceroute</b> (Ctrl+T, ou clic droit sur une station) montre le chemin vers une "
+        "station et le chemin du retour — ils peuvent différer. <b>Range test</b> envoie des pings "
+        "numérotés avec votre position (GPS si disponible) ; chaque station liste ceux qu'elle a "
+        "reçus et la distance, et les note dans <i>~/.local/share/liaisonos/mesh25/rangetest.csv</i>. "
+        "<b>Santé des routes</b> : quand deux messages par un saut ne sont pas livrés, ce saut est "
+        "retiré des routes jusqu'à ce qu'il fonctionne de nouveau (Learned routes ▸ Health).</p>"
 
         "<h3 style='color:%1;'>Carte réseau</h3>"
         "<p>Qui-entend-qui (A→B : A entend B). Déplacez les nœuds, zoom à la molette, "
-        "<b>Re-layout</b> pour réétaler. <b>Clic droit sur un nœud</b> : Chat, Courriel, "
-        "recherche QRZ ou Carte (la Carte exige un locator reçu par balise).</p>"
+        "<b>Re-layout</b> pour réétaler. <b>Clic droit sur un nœud</b> pour clavarder ou "
+        "écrire ; cliquez une station pour voir le nom et la localité de l'opérateur selon "
+        "la base d'indicatifs embarquée. <b>Map</b> affiche un fond de carte hors ligne et "
+        "<b>Tiles</b> choisit la région installée — sans Internet.</p>"
 
         "<h3 style='color:%1;'>Clés</h3>"
         "<p>Les clés sont publiques — elles authentifient un indicatif, elles ne cachent pas "
@@ -735,6 +950,84 @@ void MainWindow::openAbout()
     showDocWindow("Mesh25 — About / À propos", html);
 }
 
+// ---- Network ▸ Learned routes (route learning, step 1) ----------------------
+// What this station has learned from the traffic it heard: the links (one-way
+// or both ways) and, from them, the route to each station. Nothing is sent:
+// the view only asks the engine for its table, every 5 s while open.
+void MainWindow::openRoutes()
+{
+    if (m_routesDlg) { m_routesDlg->raise(); m_routesDlg->activateWindow(); return; }
+    m_routesDlg = new QDialog(this);
+    m_routesDlg->setAttribute(Qt::WA_DeleteOnClose);
+    m_routesDlg->setWindowTitle("Mesh25 — Learned routes");
+    m_routesDlg->resize(640, 520);
+    QVBoxLayout *lay = new QVBoxLayout(m_routesDlg);
+    lay->addWidget(new QLabel("Learned from the traffic this station heard and from delivery ACKs. "
+                              "<b>Confirmed</b> = seen in that direction; <b>assumed</b> = only the "
+                              "reverse was seen (links can be one-way).", m_routesDlg));
+    lay->itemAt(0)->widget()->setProperty("wordWrap", true);
+    QSplitter *sp = new QSplitter(Qt::Vertical, m_routesDlg);
+    m_routesTree = new QTreeWidget(sp);
+    m_routesTree->setHeaderLabels({ "Station", "Via", "Hops", "Route" });
+    m_routesTree->setRootIsDecorated(false);
+    m_linksTree = new QTreeWidget(sp);
+    m_linksTree->setHeaderLabels({ "From", "To", "Last heard", "Seen", "Both ways", "Health" });
+    m_linksTree->setRootIsDecorated(false);
+    sp->addWidget(m_routesTree);
+    sp->addWidget(m_linksTree);
+    lay->addWidget(sp, 1);
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Close, m_routesDlg);
+    lay->addWidget(bb);
+    connect(bb, &QDialogButtonBox::rejected, m_routesDlg, &QDialog::close);
+    connect(m_routesDlg, &QObject::destroyed, this, [this]() {
+        m_routesDlg = nullptr; m_routesTree = nullptr; m_linksTree = nullptr; });
+    auto ask = [this]() { QJsonObject c; c.insert("type", "routes"); engineCommand(c); };
+    QTimer *t = new QTimer(m_routesDlg);
+    connect(t, &QTimer::timeout, m_routesDlg, ask);
+    t->start(5000);
+    ask();
+    m_routesDlg->show();
+}
+
+void MainWindow::fillRoutes(const QVariantMap &d)
+{
+    if (!m_routesTree || !m_linksTree) return;
+    auto age = [](qint64 s) {
+        return s < 60 ? QString("%1 s").arg(s) : s < 3600 ? QString("%1 min").arg(s / 60)
+                                                           : QString("%1 h %2").arg(s / 3600).arg((s % 3600) / 60, 2, 10, QChar('0'));
+    };
+    m_routesTree->clear();
+    for (const QVariant &v : d.value("routes").toList()) {
+        const QVariantMap r = v.toMap();
+        const bool ok = r.value("reachable").toBool();
+        const QStringList via = r.value("via").toStringList();
+        auto *it = new QTreeWidgetItem(m_routesTree, {
+            r.value("dest").toString(),
+            !ok ? QString("—") : via.isEmpty() ? QString("direct") : via.join(" → "),
+            ok ? QString::number(r.value("hops").toInt()) : QString(),
+            !ok ? QString("no way known") : r.value("confirmed").toBool() ? QString("confirmed") : QString("assumed") });
+        if (ok && !r.value("confirmed").toBool()) it->setForeground(3, QBrush(QColor("#FFA500")));
+        if (!ok) it->setForeground(3, QBrush(QColor("#9e9e9e")));
+    }
+    m_linksTree->clear();
+    QVariantList links = d.value("links").toList();
+    std::sort(links.begin(), links.end(), [](const QVariant &a, const QVariant &b) {
+        return a.toMap().value("ageS").toLongLong() < b.toMap().value("ageS").toLongLong(); });
+    for (const QVariant &v : links) {
+        const QVariantMap l = v.toMap();
+        const int fails = l.value("fails").toInt();
+        auto *it = new QTreeWidgetItem(m_linksTree, {
+            l.value("from").toString(), l.value("to").toString(),
+            age(l.value("ageS").toLongLong()), QString::number(l.value("count").toInt()),
+            l.value("twoWay").toBool() ? QString("yes") : QString("one way so far"),
+            l.value("down").toBool() ? QString("down — %1 DMs lost").arg(fails)
+                                     : fails ? QString("%1 DM lost").arg(fails) : QString("ok") });
+        if (fails) it->setForeground(5, QBrush(QColor(l.value("down").toBool() ? "#ff6b6b" : "#FFA500")));
+    }
+    for (int c = 0; c < m_routesTree->columnCount(); ++c) m_routesTree->resizeColumnToContents(c);
+    for (int c = 0; c < m_linksTree->columnCount(); ++c) m_linksTree->resizeColumnToContents(c);
+}
+
 void MainWindow::openPathfinder()
 {
     bool ok = false;
@@ -780,10 +1073,7 @@ void MainWindow::openPathfinder()
             QString("Message to %1 via %2:").arg(target, via),
             QLineEdit::Normal, "", &ok2).trimmed();
         if (!ok2 || text.isEmpty()) return;
-        QJsonObject rc; rc.insert("type", "relay");
-        rc.insert("via", via); rc.insert("target", target); rc.insert("text", text);
-        engineCommand(rc);
-        setStatus(QString("Relaying to %1 via %2…").arg(target, via), "#6cb6ff");
+        sendDmVia(target, via, text);
     });
 
     // Clear our pointers when it closes.
@@ -794,6 +1084,145 @@ void MainWindow::openPathfinder()
     m_pathDialog = dlg;
     m_pathList = list;
     dlg->show();
+}
+
+void MainWindow::openTrace(const QString &target)
+{
+    if (!m_traceDialog) {
+        QDialog *dlg = new QDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->setWindowTitle("Traceroute — LiaisonOS Mesh25");
+        dlg->resize(560, 340);
+        QVBoxLayout *lay = new QVBoxLayout(dlg);
+        lay->addWidget(new QLabel("The way a message takes to a station, and the way back "
+                                  "(they can differ). Answers can take a minute on a busy channel.", dlg));
+        QHBoxLayout *row = new QHBoxLayout();
+        QComboBox *to = new QComboBox(dlg);
+        to->setEditable(true);
+        to->addItems(knownStations());
+        to->setMinimumWidth(180);
+        QPushButton *go = new QPushButton("Trace", dlg);
+        go->setDefault(true);
+        row->addWidget(new QLabel("Station:", dlg));
+        row->addWidget(to, 1);
+        row->addWidget(go);
+        lay->addLayout(row);
+        QListWidget *list = new QListWidget(dlg);
+        list->setWordWrap(true);
+        lay->addWidget(list, 1);
+        QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
+        lay->addWidget(bb);
+        connect(bb, &QDialogButtonBox::rejected, dlg, &QDialog::close);
+        connect(go, &QPushButton::clicked, dlg, [this, to]() {
+            const QString t = to->currentText().trimmed().toUpper();
+            static const QRegularExpression re("^[A-Z0-9]{1,6}(-([0-9]|1[0-5]))?$");
+            if (!re.match(t).hasMatch() || t == m_me) {
+                traceLine(QString("'%1' is not a station to trace.").arg(t), "#ff6b6b");
+                return;
+            }
+            QJsonObject c; c.insert("type", "trace"); c.insert("target", t);
+            engineCommand(c);
+        });
+        connect(dlg, &QObject::destroyed, this, [this]() { m_traceDialog = nullptr; m_traceList = nullptr; });
+        m_traceDialog = dlg;
+        m_traceList = list;
+        if (!target.isEmpty()) to->setCurrentText(target);
+        dlg->show();
+        if (!target.isEmpty()) go->click();
+        return;
+    }
+    m_traceDialog->show();
+    m_traceDialog->raise();
+    m_traceDialog->activateWindow();
+    if (!target.isEmpty())
+        if (QComboBox *to = m_traceDialog->findChild<QComboBox *>()) {
+            to->setCurrentText(target);
+            if (QPushButton *go = m_traceDialog->findChild<QPushButton *>()) go->click();
+        }
+}
+
+RangeTestWindow *MainWindow::rangeWindow()
+{
+    if (!m_range) {
+        // Parentless -> its own window, not pinned on top of the main window.
+        m_range = new RangeTestWindow(m_me,
+            [this](const QJsonObject &c) { engineCommand(c); },
+            [this]() {
+                return gpsFixFresh() ? QString("%1,%2").arg(m_gpsLat, 0, 'f', 5).arg(m_gpsLon, 0, 'f', 5)
+                                     : myGrid();
+            }, nullptr);
+        WindowMemory::attach(m_range, "rangetest");
+    }
+    return m_range;
+}
+
+void MainWindow::showKissBar(bool down, const QString &detail)
+{
+    if (!m_kissBar) return;
+    static const QString red = "QFrame { background:#5c1a1a; border:1px solid #cc4444; border-radius:4px; }"
+                               "QLabel { color:#ffd6d6; border:none; }";
+    static const QString green = "QFrame { background:#173d22; border:1px solid #4ade80; border-radius:4px; }"
+                                 "QLabel { color:#d6ffe0; border:none; }";
+    if (!m_kissHide) {
+        m_kissHide = new QTimer(this);
+        m_kissHide->setSingleShot(true);
+        connect(m_kissHide, &QTimer::timeout, this, [this]() {
+            if (m_tnc && m_tnc->isConnected()) m_kissBar->hide();
+        });
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    while (!m_kissDrops.isEmpty() && now - m_kissDrops.first() > 5 * 60 * 1000) m_kissDrops.removeFirst();
+    const QString drops = m_kissDrops.size() >= 2
+        ? QString("<br><b>The link dropped %1 times in the last 5 min</b> — check the TNC, its cable "
+                  "or Direwolf.").arg(m_kissDrops.size())
+        : QString();
+    static const QString amber = "QFrame { background:#4a3505; border:1px solid #FFA500; border-radius:4px; }"
+                                 "QLabel { color:#ffe8c0; border:none; }";
+    if (!down) {
+        if (!m_kissBar->isVisible()) return;           // it was never down: nothing to say
+        // The port is open again - that does not prove the radio is on (a
+        // cable adapter, Bluetooth or Direwolf open with the HT off). Stay
+        // until a frame is heard from the radio.
+        m_kissWaitRadio = true;
+        m_kissHide->stop();
+        m_kissBar->setStyleSheet(amber);
+        m_kissLbl->setText(QString("<b>KISS port open again</b> (%1), but <b>nothing heard from the radio yet</b> "
+                                   "— is the radio on? This goes away when a station is heard.%2")
+                               .arg(m_kissDevice.toHtmlEscaped(), drops));
+        return;
+    }
+    m_kissWaitRadio = false;
+    m_kissHide->stop();
+    m_kissBar->setStyleSheet(red);
+    m_kissLbl->setText(QString("<b>⚠ KISS TNC not connected</b> (%1) — nothing goes on the air. "
+                               "Mesh25 retries every 5 s; <b>Reconnect</b> forces it now.%2%3")
+                           .arg(m_kissDevice.toHtmlEscaped(),
+                                detail.isEmpty() ? QString() : "<br><small>" + detail.toHtmlEscaped() + "</small>",
+                                drops));
+    m_kissBar->show();
+}
+
+void MainWindow::kissRadioHeard()
+{
+    if (!m_kissWaitRadio || !m_kissBar || !m_kissBar->isVisible()) return;
+    m_kissWaitRadio = false;
+    m_kissBar->setStyleSheet("QFrame { background:#173d22; border:1px solid #4ade80; border-radius:4px; }"
+                             "QLabel { color:#d6ffe0; border:none; }");
+    m_kissLbl->setText(QString("<b>✓ Radio heard</b> on the KISS TNC (%1) — back on the air.")
+                           .arg(m_kissDevice.toHtmlEscaped()));
+    if (m_kissHide) m_kissHide->start(10000);
+}
+
+void MainWindow::traceLine(const QString &text, const QString &color)
+{
+    const QString line = QDateTime::currentDateTime().toString("HH:mm:ss") + "  " + text;
+    if (m_traceList) {
+        QListWidgetItem *it = new QListWidgetItem(line, m_traceList);
+        it->setForeground(QColor(color));
+        m_traceList->scrollToBottom();
+    } else {
+        appendSystem(activeChannelKey(), "Traceroute: " + text);
+    }
 }
 
 MailWindow *MainWindow::mailbox()
@@ -974,15 +1403,24 @@ QString MainWindow::msgHtml(const Msg &m, const Theme &t) const
         return QString("<div style='color:%1; font-size:%2px; margin:2px 0;'>%3</div>")
             .arg(t.sys).arg(sysSize()).arg(m.text.toHtmlEscaped());
     }
+    if (m.state == MsgMissing || m.state == MsgLost || m.state == MsgUnsent) {
+        return QString("<div style='color:%1; font-size:%2px; font-style:italic; margin:2px 0;'>%3</div>")
+            .arg(t.sys).arg(sysSize()).arg(m.text.toHtmlEscaped());
+    }
     const QString nameColor = m.mine ? t.nameMine : t.nameOther;
+    const bool late = (m.state == MsgLate);
+    const QString lateTag = late
+        ? QString("<span style='color:#FFA500; font-size:%1px;'> &nbsp;late</span>").arg(metaSize())
+        : QString();
     return QString(
         "<div style='margin:5px 0;'>"
         "<span style='color:%1; font-weight:bold; font-size:%2px;'>%3</span>"
-        "<span style='color:%4; font-size:%5px;'> &nbsp;%6</span><br>"
-        "<span style='color:%7; font-size:%2px;'>%8</span></div>")
+        "<span style='color:%4; font-size:%5px;'> &nbsp;%6</span>%9<br>"
+        "<span style='color:%7; font-size:%2px;%10'>%8</span></div>")
         .arg(nameColor).arg(m_fontSize).arg(m.who.toHtmlEscaped())
         .arg(t.meta).arg(metaSize()).arg(m.meta.toHtmlEscaped())
-        .arg(t.text, m.text.toHtmlEscaped());
+        .arg(m.state == MsgWaiting ? t.meta : t.text, m.text.toHtmlEscaped(), lateTag,
+             late ? QStringLiteral(" font-style:italic;") : QString());
 }
 
 void MainWindow::renderChannel(const QString &key)
@@ -1124,6 +1562,13 @@ void MainWindow::saveHistory()
             mo.insert("meta", m.meta);
             mo.insert("mine", m.mine);
             mo.insert("system", m.system);
+            if (m.at > 0) mo.insert("at", (double) m.at);
+            if (m.seq > 0 || m.state != MsgNormal) {
+                mo.insert("origin", m.origin);
+                mo.insert("day", m.day);
+                mo.insert("seq", m.seq);
+                mo.insert("state", m.state);
+            }
             arr.append(mo);
         }
         QJsonObject ch;
@@ -1164,6 +1609,20 @@ void MainWindow::loadHistory()
             m.meta   = mo.value("meta").toString();
             m.mine   = mo.value("mine").toBool();
             m.system = mo.value("system").toBool();
+            m.origin = mo.value("origin").toString();
+            m.day    = mo.value("day").toString();
+            m.seq    = mo.value("seq").toInt();
+            m.state  = mo.value("state").toInt();
+            m.at     = (qint64) mo.value("at").toDouble();
+            // A hole still "requesting" when we closed can't be answered now.
+            if (m.state == MsgMissing) {
+                m.state = MsgLost;
+                m.text  = QString("✗ message #%1 from %2 not received").arg(m.seq).arg(m.origin);
+            }
+            if (m.state == MsgWaiting) {     // closed while it was held: it never went out
+                m.state = MsgUnsent;
+                m.text  = QString("✗ not sent (Mesh25 closed while it was waiting): %1").arg(m.text);
+            }
             hist.append(m);
         }
         m_history[key] = hist;
@@ -1191,12 +1650,25 @@ void MainWindow::clearCurrentRoom()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // A normal close signs off on the air first (QRT, sent twice), so the
+    // other stations see us leave. Once it has gone out, finishSignOff()
+    // closes again and we fall through.
+    if (!m_signedOff && m_engine && m_tnc && m_tnc->isConnected()) {
+        m_signedOff = true;
+        event->ignore();
+        if (m_input) m_input->setEnabled(false);
+        setStatus("73 — signing off (QRT)…", "#FFA500");
+        sendCmd(QJsonObject{ {"type", "qrt"} });
+        QTimer::singleShot(6000, this, [this]{ close(); });   // never hang on a dead link
+        return;
+    }
     // Closing the window stops the mode. The engine runs in-process (no child
     // to reap), so the old QProcess-bridge crash-on-shutdown class of bug is gone.
     saveHistory();   // persist transcripts so rooms come back on next launch
     // Close companion windows (the net map is parentless) so they don't linger.
     if (m_netmap)  m_netmap->close();
     if (m_mail)    m_mail->close();
+    if (m_range)   m_range->close();
     if (m_keysWin) m_keysWin->close();
     if (m_tnc) m_tnc->close();       // release the TNC socket/serial cleanly
     QMainWindow::closeEvent(event);
@@ -1262,8 +1734,24 @@ void MainWindow::initBackend()
     connect(m_engine, &MeshEngine::engineEvent, this, &MainWindow::onEngineEvent);
 
     appendSystem("CQ", QString("Opening TNC: %1").arg(m_kissDevice));
+    connect(m_tnc, &KissTnc::frameReceived, this, [this]() { kissRadioHeard(); });
+    connect(m_tnc, &KissTnc::kissState, this, [this](bool ok, const QString &msg) {
+        if (ok) { if (m_kissBar && m_kissBar->isVisible()) showKissBar(false); return; }
+        // The port is open but the TNC is at its command prompt: red, loud.
+        showKissBar(true, msg);
+        m_kissLbl->setText(QString("<b>⚠ The TNC is NOT in KISS mode</b> (%1) — nothing is sent or received."
+                                   "<br>%2").arg(m_kissDevice.toHtmlEscaped(), msg.toHtmlEscaped()));
+        appendSystem(activeChannelKey(), "KISS TNC: " + msg);
+    });
+    connect(m_tnc, &KissTnc::statusChanged, this, [this](const QString &msg) {
+        if (m_kissBar && m_kissBar->isVisible() && m_tnc && !m_tnc->isConnected()) showKissBar(true, msg);
+    });
     m_engine->start();                 // emits 'ready'
     m_tnc->open(m_kissDevice, m_baud); // connects + emits status open/close
+    // Not up a few seconds after start: say so (a link that comes up hides it).
+    QTimer::singleShot(4000, this, [this]() {
+        if (m_tnc && !m_tnc->isConnected()) showKissBar(true, m_tnc->status());
+    });
 }
 
 void MainWindow::engineCommand(const QJsonObject &cmd)
@@ -1301,6 +1789,27 @@ void MainWindow::performScripted(const QJsonObject &action)
     // every network map the way a real beacon does.
     if (type == "beacon") { beaconNow(); return; }
 
+    // A range test ping: stamped with where we are now (GPS fix or grid), and
+    // the Range test window comes up so the operator sees the run.
+    if (type == "range-ping") {
+        RangeTestWindow *w = rangeWindow();
+        w->show();
+        QJsonObject a = action;
+        if (a.value("pos").toString().isEmpty())
+            a.insert("pos", gpsFixFresh() ? QString("%1,%2").arg(m_gpsLat, 0, 'f', 5).arg(m_gpsLon, 0, 'f', 5)
+                                          : myGrid());
+        engineCommand(a);
+        return;
+    }
+
+    // A mail cue is acted in the Mail window: Compose opens, the fields are
+    // typed, Send is clicked (the normal send path).
+    if (type == "mail") {
+        mailbox()->scriptedSend(action.value("to").toString(), action.value("subject").toString(),
+                                action.value("body").toString());
+        return;
+    }
+
     // Only room/DM text is acted on screen; anything else goes straight to the
     // engine (none of it has a visible "typing" equivalent).
     if (type != "tx" || !m_input || !m_tabs) { engineCommand(action); return; }
@@ -1327,12 +1836,18 @@ void MainWindow::performScripted(const QJsonObject &action)
         const QString room = to;
         QTimer::singleShot(noticeDelayMs(), this, [this, room] {
             if (m_typeText.isEmpty()) return;        // stopped meanwhile
+            bool found = false;
             for (int i = 0; i < m_tabs->count(); ++i) {
                 QWidget *w = m_tabs->widget(i);
                 if (w && w->property("channel").toString() == room) {
-                    m_tabs->setCurrentIndex(i); break;
+                    m_tabs->setCurrentIndex(i); found = true; break;
                 }
             }
+            // A DM to a station with no tab yet: open its talk the way an
+            // operator does (right-click > Message…), so the line takes the
+            // path the GUI picks - never typed into the wrong room.
+            if (!found && !isRoomTab(room)) openDmTo(room);
+            else if (!found) { m_typeText.clear(); drillLog("cue to an unjoined room skipped: " + room); return; }
             startTypingAfterPause();
         });
         return;
@@ -1444,11 +1959,22 @@ void MainWindow::loadScenario()
     const QString file = QFileDialog::getOpenFileName(
         this, "Load scenario", QDir::homePath(), "Scenario (*.json);;All files (*)");
     if (file.isEmpty()) return;
+    if (loadStress(file)) {                  // a stress test, not a scripted drill
+        QJsonObject stop; stop.insert("type", "beacon"); stop.insert("action", "stop");
+        engineCommand(stop);                 // beacons would skew the measurement
+        return;
+    }
 
     if (!m_scenario) {
         m_scenario = new ScenarioRunner(m_engine, this);
-        connect(m_scenario, &ScenarioRunner::statusChanged, this,
-                [this](const QString &t) { drillLog(t); });
+        connect(m_scenario, &ScenarioRunner::statusChanged, this, [this](const QString &t) {
+            drillLog(t);
+            // This station's part is over: a mail drill ends on the Inbox,
+            // newest received mail open (once our last mail is delivered).
+            if (m_mail && m_scenario->state() == ScenarioRunner::State::Finished)
+                m_mail->endInInboxAfterDelivery();
+            if (!drillActive()) startBeaconIfEnabled();   // take over: Beacon menu applies again
+        });
         connect(m_scenario, &ScenarioRunner::logLine, this,
                 [this](const QString &t) { drillLog(t); });
         m_scenario->setPerformer([this](const QJsonObject &a) { performScripted(a); });
@@ -1463,6 +1989,7 @@ void MainWindow::loadScenario()
 
 void MainWindow::rollScenario()
 {
+    if (m_stressArmed) { startStress(); return; }
     if (!m_scenario || m_scenario->state() == ScenarioRunner::State::Empty) {
         drillLog("Roll ignored: no scenario loaded.");
         return;
@@ -1472,16 +1999,19 @@ void MainWindow::rollScenario()
 
 void MainWindow::stopScenario()
 {
+    if (m_stressFile || m_stressArmed) { stopStress(); return; }
     if (m_typeTimer) m_typeTimer->stop();
     m_typeText.clear();
     if (m_input) m_input->clear();
     if (!m_scenario) return;
     m_scenario->stop();
+    if (!drillActive()) startBeaconIfEnabled();   // stopped: Beacon menu applies again
 }
 #endif
 
 void MainWindow::onEngineEvent(const QString &type, const QVariantMap &data)
 {
+    if (type == "routes") { fillRoutes(data); return; }   // only the Routes view asks for it
     handleEvent(type, QJsonObject::fromVariantMap(data));
 #ifdef MESH25_DRILL
     // A loaded scenario watches the same event stream the GUI does, so its
@@ -1492,7 +2022,17 @@ void MainWindow::onEngineEvent(const QString &type, const QVariantMap &data)
 
 void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
 {
+#ifdef MESH25_DRILL
+    // Stress test, same standard as a drill: roll ONE station; every station
+    // that has the stress file loaded starts on hearing the first STRESS line.
+    if (m_stressArmed && type == "rx" && o.value("message").toString().startsWith("STRESS "))
+        startStress();
+    if (m_stressFile) stressLog(type, o);
+#endif
     if (type == "ready") {
+        // The radio's frame limit, from the mode (--max-frame / MESH25_MAX_FRAME).
+        if (const int mf = qEnvironmentVariableIntValue("MESH25_MAX_FRAME"); mf > 0)
+            sendCmd(QJsonObject{ {"type", "max-frame"}, {"bytes", mf} });
         const QString call = o.value("callsign").toString();
         const int ssid = o.value("ssid").toInt(0);
         // Prefer the engine's own routing address when it reports one.
@@ -1503,6 +2043,9 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         setWindowTitle(QString("Mesh25 — %1").arg(m_me));
         setStatus(QString("Ready as %1%2")
                       .arg(m_me, signing ? "  (signing on)" : "  (unsigned)"), "#4ade80");
+#ifdef MESH25_NOBEACONS
+        drillLog("drill build: automatic beacons OFF (--nobeacons) - Ctrl+B / scenario cues only");
+#endif
         for (const auto &r : kDefaultRooms) {
             const QString code = QString::fromLatin1(r.code);
             if (code != "CQ") {
@@ -1555,9 +2098,19 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         setStatus(parkedVia.isEmpty()
                       ? QString("✉ New mail from %1 — Ctrl+M to open").arg(from)
                       : QString("✉ Mail from %1 (parked via %2) — Ctrl+M").arg(from, parkedVia), "#6cb6ff");
+#ifdef MESH25_DRILL
+        // During a drill the operator "notices" the new mail after a beat and
+        // opens it - the Inbox comes forward with the new message shown.
+        if (m_scenario && (m_scenario->state() == ScenarioRunner::State::Armed
+                           || m_scenario->state() == ScenarioRunner::State::Running))
+            QTimer::singleShot(noticeDelayMs(), this, [this] { mailbox()->revealNewestInbox(); });
+#endif
     }
     else if (type == "mail-sent") {
-        // GUI already records Sent on compose; nothing to do.
+        // Composed mail is already in Sent; a scripted one gets filed here.
+        mailbox()->recordSent(o.value("to").toString(), o.value("id").toString(),
+                              o.value("subject").toString(), o.value("body").toString(),
+                              o.value("mesh").toBool());
     }
     else if (type == "mail-ack") {
         mailbox()->markAcked(o.value("id").toString());
@@ -1681,12 +2234,16 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
             }
             refreshRoster();
         }
-        if (m_pathList && target == m_pathTarget) {
+        // A search without SSID is answered with the exact station heard.
+        const bool forOurSearch = target == m_pathTarget
+            || (!m_pathTarget.contains('-') && target.section('-', 0, 0) == m_pathTarget);
+        if (m_pathList && forOurSearch) {
             const QString from = o.value("from").toString();
             const int age = o.value("ageSec").toInt(0);
-            const QString ageStr = age <= 0 ? "direct — hears your query"
-                                 : age < 60  ? QString("heard %1s ago").arg(age)
-                                             : QString("heard %1m ago").arg(age / 60);
+            QString ageStr = age <= 0 ? "direct — hears your query"
+                           : age < 60  ? QString("heard %1s ago").arg(age)
+                                       : QString("heard %1m ago").arg(age / 60);
+            if (target != m_pathTarget) ageStr += QString(" (as %1)").arg(target);
             // Update existing row for this responder, else add one.
             QListWidgetItem *found = nullptr;
             for (int i = 0; i < m_pathList->count(); ++i)
@@ -1708,6 +2265,7 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString v      = o.value("verification").toString();
         if (!origin.isEmpty()) {
             ensureTab(origin, origin, /*closable=*/true);
+            setTabRelay(origin, via);        // answer back through the same relay
             QString meta = QString("%1 · via %2").arg(QDateTime::currentDateTime().toString("HH:mm:ss"), via);
             const QString badge = verifyBadge(v);
             if (!badge.isEmpty()) meta += " · " + badge;
@@ -1717,13 +2275,98 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
             if (!origin.isEmpty()) m_pathReach[via].insert(origin);  // origin reachable via it
         }
     }
+    else if (type == "dm-acked") {
+        setDmStatus(o.value("channel").toString(), o.value("day").toString(), o.value("seq").toInt(),
+                    "✓ delivered");
+    }
+    else if (type == "dm-hop") {            // the relay was heard passing our line on
+        setDmStatus(o.value("channel").toString(), o.value("day").toString(), o.value("seq").toInt(),
+                    "↪ at " + o.value("via").toString());
+    }
+    else if (type == "dm-retry") {
+        setDmStatus(o.value("channel").toString(), o.value("day").toString(), o.value("seq").toInt(),
+                    QString("↻ resent %1/%2").arg(o.value("try").toInt()).arg(o.value("of").toInt()));
+    }
+    else if (type == "dm-failed") {
+        setDmStatus(o.value("channel").toString(), o.value("day").toString(), o.value("seq").toInt(),
+                    "✗ not delivered");
+        appendSystem(o.value("channel").toString(),
+                     QString("#%1 was not delivered (no ACK after %2 tries) — try SMA#%1 later, "
+                             "or another way to reach the station.")
+                         .arg(o.value("seq").toInt()).arg(o.value("tries").toInt()));
+    }
     else if (type == "relay-sent") {
-        setStatus(QString("Relayed to %1 via %2").arg(o.value("target").toString(),
-                                                      o.value("via").toString()), "#4ade80");
+        // Our relayed message: in a DM tab for the target, like any DM we send.
+        const QString target = o.value("target").toString();
+        const QString via    = o.value("via").toString();
+        if (!target.isEmpty()) {
+            ensureTab(target, target, /*closable=*/true);
+            setTabRelay(target, via);
+            appendMessage(target, m_me, o.value("text").toString(),
+                          QString("%1 · via %2").arg(QDateTime::currentDateTime().toString("HH:mm:ss"), via),
+                          /*mine=*/true);
+        }
+        setStatus(QString("Relayed to %1 via %2").arg(target, via), "#4ade80");
     }
     else if (type == "relayed-out") {
         setStatus(QString("↪ Relayed %1 → %2 (you helped the net)")
                       .arg(o.value("origin").toString(), o.value("target").toString()), "#6cb6ff");
+    }
+    else if (type == "link-failed" && o.value("down").toBool()) {
+        // Route health: a hop that lost DMs is out of the routes. A talk that
+        // used it as its relay drops it; the next line picks another way.
+        const QString a = o.value("from").toString().toUpper(), b = o.value("to").toString().toUpper();
+        const QString me = m_me.toUpper();
+        for (const QString &c : m_tabRelay.keys()) {
+            const QString r = m_tabRelay.value(c).toUpper();
+            if ((a == me && b == r) || (a == r && b == c.toUpper())) {
+                m_tabRelay.remove(c);
+                appendSystem(c, QString("Lines through %1 were not delivered — the next one looks for another way.").arg(r));
+            }
+        }
+        if (a == me) appendSystem(activeChannelKey(), QString("Route health: %1 does not seem to hear us lately — left out of routes.").arg(b));
+    }
+    else if (type == "tx-failed") {
+        const qint64 t = QDateTime::currentMSecsSinceEpoch();
+        if (t - m_txFailNoted > 20000) {
+            m_txFailNoted = t;
+            appendSystem(activeChannelKey(), QString("⚠ NOT SENT — the KISS TNC is not ready (%1).")
+                                                 .arg(o.value("why").toString()));
+        }
+        showKissBar(true, o.value("why").toString());
+    }
+    else if (type == "range-sent") {
+        rangeWindow()->onSent(o.toVariantMap());
+    }
+    else if (type == "range-rx") {
+        RangeTestWindow *w = rangeWindow();
+        w->onRx(o.toVariantMap());
+        if (!w->isVisible())
+            setStatus(QString("Range test: ping #%1 of %2 from %3 — Network ▸ Range test…")
+                          .arg(o.value("n").toInt()).arg(o.value("of").toInt()).arg(o.value("from").toString()), "#6cb6ff");
+    }
+    else if (type == "trace-sent") {
+        traceLine(QString("Tracing %1…").arg(o.value("target").toString()), "#6cb6ff");
+    }
+    else if (type == "trace-result") {
+        const QString t = o.value("target").toString();
+        const QStringList fwd = o.value("forward").toString().split(',', Qt::SkipEmptyParts);
+        const QStringList back = o.value("back").toString().split(',', Qt::SkipEmptyParts);
+        QStringList there = QStringList{ m_me } + fwd + QStringList{ t };
+        QStringList home = QStringList{ t } + back + QStringList{ m_me };
+        auto hops = [](const QStringList &r) {
+            return r.isEmpty() ? QString("direct") : QString("%1 relay%2").arg(r.size()).arg(r.size() > 1 ? "s" : "");
+        };
+        traceLine(QString("%1 answered in %2 s\n   there: %3  (%4)\n   back:  %5  (%6)")
+                      .arg(t).arg(o.value("ms").toDouble() / 1000.0, 0, 'f', 1)
+                      .arg(there.join(" → "), hops(fwd), home.join(" → "), hops(back)), "#7ee787");
+        setStatus(QString("Traceroute: %1 — there %2, back %3").arg(t, hops(fwd), hops(back)), "#7ee787");
+    }
+    else if (type == "trace-timeout") {
+        traceLine(QString("%1: no answer (not on the air, or out of reach).").arg(o.value("target").toString()), "#ff6b6b");
+    }
+    else if (type == "trace-answered") {
+        setStatus(QString("Traceroute from %1 answered.").arg(o.value("from").toString()), "#6cb6ff");
     }
     else if (type == "pathfinder-sent") {
         setStatus(QString("Pathfinder: asking who can reach %1…").arg(o.value("target").toString()), "#6cb6ff");
@@ -1783,11 +2426,14 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
     else if (type == "status") {
         const QString state = o.value("state").toString();
         if (state == "open") {
+            showKissBar(false);
             setStatus("TNC open — on air", "#4ade80");
             m_send->setEnabled(true);
             m_input->setEnabled(true);
             m_input->setFocus();
         } else if (state == "close") {
+            if (!m_kissManual) m_kissDrops.append(QDateTime::currentMSecsSinceEpoch());
+            showKissBar(true, m_tnc ? m_tnc->status() : QString());
             setStatus("TNC connection closed", "#cc4444");
             m_send->setEnabled(false);
             m_input->setEnabled(false);
@@ -1804,12 +2450,46 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString display = (kind == "dm") ? from : roomDisplay(channel);
         ensureTab(channel, display, /*closable=*/ !m_defaultCodes.contains(channel));
 
-        QString meta = QDateTime::currentDateTime().toString("HH:mm:ss");
+        // A late line shows when its author said it, not when it was recovered.
+        const qint64 saidAt = (qint64) o.value("sent").toDouble();
+        QString meta = (o.value("late").toBool() && saidAt > 0
+                            ? QDateTime::fromMSecsSinceEpoch(saidAt).toLocalTime()
+                            : QDateTime::currentDateTime()).toString("HH:mm:ss");
+        if (o.value("seq").toInt() > 0) meta += QString(" · #%1").arg(o.value("seq").toInt());
         const QString badge = verifyBadge(v);
         if (!badge.isEmpty()) meta += " · " + badge;
-        appendMessage(channel, from, msg, meta, /*mine=*/false);
+        const QString via = o.value("via").toString();     // a resend relayed by another station
+        if (!via.isEmpty()) {
+            meta += " · via " + via;
+            if (kind == "dm" && !directConfirmed(from)) setTabRelay(from, via);   // answer back through it
+        }
+        else if (kind == "dm") {
+            meta += " · direct";                           // say it: direct or via a relay
+            // Heard directly proves only from -> us. Reply direct only once
+            // we know from hears US; until then keep answering via the relay.
+            if (m_tabRelay.contains(from)) {
+                if (directConfirmed(from)) {
+                    setTabRelay(from, QString());
+                } else if (!m_oneWayNoted.contains(from)) {
+                    m_oneWayNoted.insert(from);
+                    appendSystem(from, QString("%1 is heard here directly, but has not been seen hearing "
+                                               "this station — replies still go via %2.")
+                                           .arg(from, m_tabRelay.value(from)));
+                }
+            }
+        }
+        const QString day = o.value("day").toString();
+        const int seq = o.value("seq").toInt();
+        const qint64 sent = (qint64) o.value("sent").toDouble();   // author's clock, 0 = unknown
+        if (o.value("late").toBool()) {
+            Msg m; m.who = from; m.text = msg; m.meta = meta; m.mine = false;
+            m.origin = from; m.day = day; m.seq = seq; m.state = MsgLate; m.at = sent;
+            showLate(channel, m);
+        } else {
+            appendMessage(channel, from, msg, meta, /*mine=*/false, from, day, seq, sent);
+        }
         markUnread(channel);
-        markHeard(from);              // heard them directly → onto the roster/map
+        markHeard(via.isEmpty() ? from : via);   // whoever we actually heard → roster/map
 
 #ifdef MESH25_DRILL
         // During a drill, traffic arriving in a background room pulls that tab
@@ -1838,15 +2518,321 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString msg     = o.value("message").toString();
         const QString channel = o.value("channel").toString();
         ensureTab(channel, roomDisplay(channel), /*closable=*/ !m_defaultCodes.contains(channel));
-        const QString when = QDateTime::currentDateTime().toString("HH:mm:ss");
-        appendMessage(channel, m_me.isEmpty() ? "me" : m_me, msg, when, /*mine=*/true);
+        const QString qid = o.value("qid").toString();
+        if (!qid.isEmpty()) {                 // a held line has gone out: drop its "waiting" copy
+            for (auto it = m_history.begin(); it != m_history.end(); ++it)
+                for (int i = 0; i < it.value().size(); ++i)
+                    if (it.value()[i].qid == qid) { it.value().removeAt(i); renderChannel(it.key()); break; }
+        }
+        if (o.contains("waiting")) { m_waiting = o.value("waiting").toInt(); updatePaceHint(); }
+        QString when = QDateTime::currentDateTime().toString("HH:mm:ss");
+        const int seq = o.value("seq").toInt();
+        if (seq > 0) when += QString(" · #%1").arg(seq);
+        if (!o.value("via").toString().isEmpty()) when += " · via " + o.value("via").toString();
+        if (o.value("ack").toBool()) when += " · ⏳";       // a DM: waiting for its ACK
+        appendMessage(channel, m_me.isEmpty() ? "me" : m_me, msg, when, /*mine=*/true,
+                      m_me, o.value("day").toString(), seq);
+    }
+    else if (type == "queued") {              // the frequency is busy: our line waits
+        const QString channel = o.value("channel").toString();
+        ensureTab(channel, roomDisplay(channel), /*closable=*/ !m_defaultCodes.contains(channel));
+        Msg m;
+        m.who = m_me.isEmpty() ? "me" : m_me; m.mine = true;
+        m.text = o.value("message").toString();
+        m.meta = "⏳ waiting for the frequency to clear";
+        m.state = MsgWaiting; m.qid = o.value("qid").toString();
+        m.at = QDateTime::currentMSecsSinceEpoch();
+        m_history[channel].append(m);
+        renderChannel(channel);
+        m_waiting = o.value("waiting").toInt();
+        m_paceState = o.value("state").toString();
+        updatePaceHint();
+    }
+    else if (type == "unqueued") {
+        const QString qid = o.value("qid").toString();
+        for (auto it = m_history.begin(); it != m_history.end(); ++it)
+            for (int i = 0; i < it.value().size(); ++i)
+                if (it.value()[i].qid == qid) { it.value().removeAt(i); renderChannel(it.key()); break; }
+        m_waiting = o.value("waiting").toInt();
+        updatePaceHint();
+    }
+    else if (type == "channel") {
+        m_paceState = o.value("state").toString();
+        m_waiting = o.value("waiting").toInt();
+        updatePaceHint();
+    }
+    else if (type == "resend-done") {
+        const QString room = o.value("room").toString();
+        QStringList sent, missing;
+        for (const QJsonValue &v : o.value("sent").toArray()) sent << "#" + v.toString();
+        for (const QJsonValue &v : o.value("missing").toArray()) missing << "#" + v.toString();
+        const QString origin = o.value("origin").toString();
+        const QString whose = (origin == m_me) ? QString() : QString(" (%1's)").arg(origin);
+        QString key = room;
+        for (auto it = m_logs.constBegin(); it != m_logs.constEnd(); ++it)
+            if (it.key().compare(room, Qt::CaseInsensitive) == 0) { key = it.key(); break; }
+        if (!sent.isEmpty())
+            appendSystem(key, QString("↻ sent again%1: %2").arg(whose, sent.join(' ')));
+        if (!missing.isEmpty())
+            appendSystem(key, QString("↻ not held here%1: %2").arg(whose, missing.join(' ')));
+    }
+    else if (type == "chat-gap") {
+        showGap(o.value("channel").toString(), o.value("from").toString(), o.value("day").toString(),
+                o.value("seq").toInt(), o.value("before").toInt());
+    }
+    else if (type == "chat-lost") {
+        showLost(o.value("channel").toString(), o.value("from").toString(),
+                 o.value("day").toString(), o.value("seq").toInt());
+    }
+    else if (type == "qrt") {
+        QStringList channels;
+        for (const QJsonValue &v : o.value("channels").toArray()) channels << v.toString();
+        showQrt(o.value("from").toString(), channels);
+    }
+    else if (type == "qrt-done") {
+        finishSignOff();
     }
     else if (type == "error") {
         appendSystem(activeChannelKey(), QString("[error] %1").arg(o.value("error").toString()));
     }
 }
 
+// ---- numbered chat: holes, late lines, sign-offs ---------------------------
+
+int MainWindow::findSeq(const QString &channelKey, const QString &origin, const QString &day,
+                        int seq, bool placeholderOnly) const
+{
+    const QList<Msg> &hist = m_history.value(channelKey);
+    for (int i = hist.size() - 1; i >= 0; --i) {
+        const Msg &m = hist[i];
+        if (m.seq != seq || m.origin != origin || m.day != day) continue;
+        if (placeholderOnly && m.state != MsgMissing && m.state != MsgLost) continue;
+        return i;
+    }
+    return -1;
+}
+
+void MainWindow::showGap(const QString &channelKey, const QString &origin, const QString &day,
+                         int seq, int beforeSeq)
+{
+    if (!m_logs.contains(channelKey) || findSeq(channelKey, origin, day, seq, false) >= 0) return;
+    Msg m;
+    m.who = origin; m.origin = origin; m.day = day; m.seq = seq; m.state = MsgMissing;
+    m.text = QString("⋯ message #%1 from %2 missing — requesting…").arg(seq).arg(origin);
+    QList<Msg> &hist = m_history[channelKey];
+    const int at = beforeSeq > 0 ? findSeq(channelKey, origin, day, beforeSeq, false) : -1;
+    if (at >= 0) hist.insert(at, m); else hist.append(m);
+    renderChannel(channelKey);
+    scheduleHistorySave();
+}
+
+void MainWindow::showLate(const QString &channelKey, const Msg &m)
+{
+    if (!m_logs.contains(channelKey)) return;
+    QList<Msg> &hist = m_history[channelKey];
+    // The "missing" line only marked where the hole was noticed; the line
+    // itself goes where it was said (see ChatOrder.h).
+    const int ph = findSeq(channelKey, m.origin, m.day, m.seq, true);
+    if (ph >= 0) hist.removeAt(ph);
+    hist.insert(lateInsertIndex(hist, m), m);
+    renderChannel(channelKey);
+    scheduleHistorySave();
+}
+
+void MainWindow::showLost(const QString &channelKey, const QString &origin, const QString &day, int seq)
+{
+    const int ph = findSeq(channelKey, origin, day, seq, true);
+    if (ph < 0) return;
+    Msg &m = m_history[channelKey][ph];
+    m.state = MsgLost;
+    m.text = QString("✗ message #%1 from %2 not received").arg(seq).arg(origin);
+    renderChannel(channelKey);
+    scheduleHistorySave();
+}
+
+void MainWindow::showQrt(const QString &from, const QStringList &channels)
+{
+    // Every room where that station spoke, as far as we know (this session,
+    // or the saved history).
+    QStringList where = channels;
+    for (auto it = m_history.constBegin(); it != m_history.constEnd(); ++it) {
+        if (where.contains(it.key())) continue;
+        for (const Msg &m : it.value())
+            if (!m.system && m.who == from) { where << it.key(); break; }
+    }
+    const QDateTime now = QDateTime::currentDateTime();
+    for (const QString &ch : where)
+        if (m_logs.contains(ch)) appendSystem(ch, QString("%1 QRT %2").arg(from, now.toString("HH:mm")));
+    auto st = m_stations.find(from);
+    if (st != m_stations.end()) {
+        st->qrt = true;
+        st->qrtAt = now;
+        refreshRoster();
+        if (m_netmap && m_netmap->isVisible()) pushNetMap();
+    }
+}
+
+// The status line tells the operator what the frequency is doing, the way
+// they would hear it on voice: busy, how many of their lines are waiting.
+void MainWindow::updatePaceHint()
+{
+    if (m_signedOff) return;
+    if (m_waiting > 0) {
+        setStatus(QString("⏳ Frequency %1 — %2 line%3 waiting, sent when it clears (Esc takes the last back)")
+                      .arg(m_paceState == "congested" ? "congested"
+                           : m_paceState == "busy" ? "busy" : "in use")
+                      .arg(m_waiting).arg(m_waiting > 1 ? "s" : ""), "#FFA500");
+        m_paceHinted = true;
+    } else if (m_paceState != "normal") {
+        setStatus(QString("Frequency %1 — your next line may wait a moment").arg(m_paceState), "#FFA500");
+        m_paceHinted = true;
+    } else if (m_paceHinted) {
+        setStatus("Frequency clear", "#5ab887");
+        m_paceHinted = false;
+    }
+}
+
+bool MainWindow::cancelLastWaiting()
+{
+    const QList<Msg> &hist = m_history.value(activeChannelKey());
+    for (int i = hist.size() - 1; i >= 0; --i)
+        if (hist[i].state == MsgWaiting && !hist[i].qid.isEmpty()) {
+            sendCmd(QJsonObject{ {"type", "cancel-queued"}, {"qid", hist[i].qid} });
+            return true;
+        }
+    return false;
+}
+
+// Sign-off: the QRT frames are queued; close once they have left for the TNC
+// (bounded, so a stuck link never keeps the window open).
+void MainWindow::finishSignOff()
+{
+    if (!m_signedOff) return;
+    if (m_tnc && m_tnc->pendingBytes() > 0 && ++m_flushTries < 20) {
+        QTimer::singleShot(100, this, [this]{ finishSignOff(); });
+        return;
+    }
+    close();
+}
+
 // ---- sending --------------------------------------------------------------
+
+bool MainWindow::isRoomTab(const QString &key) const
+{
+    const QString k = key.toUpper();
+    return k == "CQ" || m_defaultCodes.contains(key) || m_defaultCodes.contains(k)
+           || m_joinedRooms.contains(k);
+}
+
+QString MainWindow::bestPath(const QString &call) const
+{
+    if (directConfirmed(call)) return QString();                  // it hears us: direct
+    if (m_tabRelay.contains(call)) return m_tabRelay.value(call); // the relay this talk uses
+    if (m_engine) {                                               // a learned one-relay route
+        bool ok = false, conf = false;
+        const QStringList via = m_engine->routeTo(call, &ok, &conf);
+        if (ok && via.size() == 1) return via.first();
+    }
+    // A station whose beacon lists it (the roster parent), most recently heard.
+    QString best; QDateTime bestAt;
+    for (auto it = m_stations.constBegin(); it != m_stations.constEnd(); ++it)
+        if (it.value().neighbors.contains(call) && (best.isEmpty() || it.value().lastHeard > bestAt)) {
+            best = it.key(); bestAt = it.value().lastHeard;
+        }
+    if (!best.isEmpty() && !m_stations.contains(call)) return best;
+    if (m_stations.contains(call)) return QString();              // heard, no relay known: try direct
+    return QStringLiteral("*mesh");                               // nothing known: flood
+}
+
+void MainWindow::sendDmText(const QString &to, const QString &text)
+{
+    const QString path = bestPath(to);
+    if (path == "*mesh") {                // nobody knows the way: the mesh carries it
+        QJsonObject cmd;
+        cmd.insert("type", "mesh");
+        cmd.insert("dest", to);
+        cmd.insert("text", text);
+        engineCommand(cmd);
+        ensureTab(to, to, /*closable=*/true);
+        appendMessage(to, m_me.isEmpty() ? "me" : m_me, text,
+                      QDateTime::currentDateTime().toString("HH:mm:ss") + " · via mesh", /*mine=*/true);
+        return;
+    }
+    setTabRelay(to, path);                // announces a change of way
+    QJsonObject cmd;
+    cmd.insert("type", "tx");
+    cmd.insert("to", to);
+    cmd.insert("text", text);
+    cmd.insert("via", path);
+    engineCommand(cmd);
+}
+
+QStringList MainWindow::knownStations() const
+{
+    QSet<QString> s;
+    for (auto it = m_stations.constBegin(); it != m_stations.constEnd(); ++it) {
+        s.insert(it.key());
+        for (const QString &n : it.value().neighbors) s.insert(n);
+    }
+    s.remove(m_me);
+    QStringList l = s.values();
+    std::sort(l.begin(), l.end());
+    return l;
+}
+
+void MainWindow::sendDmVia(const QString &target, const QString &via, const QString &text)
+{
+    if (target.isEmpty() || text.isEmpty()) return;
+    ensureTab(target, target, /*closable=*/true);
+    setTabRelay(target, via);
+    QJsonObject cmd;
+    cmd.insert("type", "tx");
+    cmd.insert("to", target);
+    cmd.insert("text", text);
+    cmd.insert("via", via);
+    engineCommand(cmd);
+    setStatus(QString("To %1 via %2…").arg(target, via), "#6cb6ff");
+}
+
+void MainWindow::setDmStatus(const QString &channel, const QString &day, int seq, const QString &status)
+{
+    static const QStringList marks = { " · ⏳", " · ↪", " · ✓", " · ↻", " · ✗" };
+    for (auto it = m_history.begin(); it != m_history.end(); ++it) {
+        if (it.key().compare(channel, Qt::CaseInsensitive) != 0) continue;
+        for (Msg &m : it.value()) {
+            if (!m.mine || m.seq != seq || (!day.isEmpty() && !m.day.isEmpty() && m.day != day)) continue;
+            int cut = -1;
+            for (const QString &k : marks) { const int i = m.meta.indexOf(k); if (i >= 0 && (cut < 0 || i < cut)) cut = i; }
+            if (cut >= 0) m.meta.truncate(cut);
+            m.meta += " · " + status;
+            renderChannel(it.key());
+            return;
+        }
+    }
+}
+
+bool MainWindow::directConfirmed(const QString &call) const
+{
+    if (!m_engine || call.isEmpty()) return false;
+    bool ok = false, conf = false;
+    const QStringList via = m_engine->routeTo(call, &ok, &conf);
+    return ok && conf && via.isEmpty();
+}
+
+void MainWindow::setTabRelay(const QString &call, const QString &via)
+{
+    if (call.isEmpty()) return;
+    const QString was = m_tabRelay.value(call);
+    if (via.isEmpty()) {
+        if (m_tabRelay.remove(call))
+            appendSystem(call, QString("%1 is confirmed hearing this station — replies now go direct.").arg(call));
+        m_oneWayNoted.remove(call);
+        return;
+    }
+    m_tabRelay.insert(call, via);
+    if (was != via)
+        appendSystem(call, QString("Replies to %1 go via %2 (reached through it).").arg(call, via));
+}
 
 void MainWindow::sendCurrent()
 {
@@ -1856,11 +2842,36 @@ void MainWindow::sendCurrent()
     const QString to = activeChannelKey();
     if (to.isEmpty())
         return;
-    QJsonObject cmd;
-    cmd.insert("type", "tx");
-    cmd.insert("to", to);
-    cmd.insert("text", text);
-    engineCommand(cmd);
+    // SMA#67 (also SMA-67, SMA 67), SMA#60-67, SMA#67 VA2GWM: send that line
+    // to this room again - ours, or the copy we hold of another station's.
+    // The "say again" of chat; it is not sent as a chat line.
+    static const QRegularExpression sma(
+        QStringLiteral("^SMA\\s*[-#]?\\s*(\\d{1,5})(?:\\s*-\\s*(\\d{1,5}))?"
+                       "(?:\\s+([A-Z0-9]{3,7}(?:-\\d{1,2})?))?$"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch mm = sma.match(text);
+    if (mm.hasMatch()) {
+        QJsonObject rs;
+        rs.insert("type", "resend");
+        rs.insert("room", to);
+        rs.insert("from", mm.captured(1).toInt());
+        rs.insert("to", mm.captured(2).isEmpty() ? mm.captured(1).toInt() : mm.captured(2).toInt());
+        if (!mm.captured(3).isEmpty()) rs.insert("origin", mm.captured(3).toUpper());
+        engineCommand(rs);
+        m_input->clear();
+        return;
+    }
+    if (m_tabRelay.contains(to) && directConfirmed(to))
+        setTabRelay(to, QString());           // it hears us now: go direct
+    if (isRoomTab(to)) {
+        QJsonObject cmd;
+        cmd.insert("type", "tx");
+        cmd.insert("to", to);
+        cmd.insert("text", text);
+        engineCommand(cmd);
+    } else {
+        sendDmText(to, text);                 // direct, via a relay, or mesh: chosen now
+    }
     QStringList &h = m_sentHistory[to];
     if (h.isEmpty() || h.last() != text) h.append(text);
     while (h.size() > 50) h.removeFirst();
@@ -1905,6 +2916,8 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
             return false;
         if (ke->key() == Qt::Key_Up)   { recall(-1); return true; }
         if (ke->key() == Qt::Key_Down) { recall(+1); return true; }
+        if (ke->key() == Qt::Key_Escape && m_input->text().isEmpty() && cancelLastWaiting())
+            return true;
         return false;
     }
 
@@ -1935,6 +2948,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
 
 void MainWindow::joinRoom(const QString &code)
 {
+    m_joinedRooms.insert(code.toUpper());
     QJsonObject cmd;
     cmd.insert("type", "join");
     cmd.insert("room", code);
@@ -1984,6 +2998,12 @@ void MainWindow::openDmTo(const QString &callsign)
 {
     if (callsign.isEmpty()) return;
     ensureTab(callsign, callsign, /*closable=*/true);
+    const QString path = bestPath(callsign);
+    if (path == "*mesh")
+        appendSystem(callsign, QString("No known way to %1 yet: messages go out via the mesh "
+                                       "(relayed by everyone) until one is learned.").arg(callsign));
+    else
+        setTabRelay(callsign, path);      // says "replies go via X" when it is a relay
     if (m_logs.contains(callsign))
         m_tabs->setCurrentWidget(m_logs.value(callsign));
     m_input->setFocus();
@@ -1993,11 +3013,16 @@ void MainWindow::openDmTo(const QString &callsign)
 
 void MainWindow::startBeaconIfEnabled()
 {
-#ifdef MESH25_DRILL
-    // Drill build: NO automatic beacons, whatever the Beacon menu says. On a
-    // recorded take every beacon must come from a scenario cue or Ctrl+B, so a
-    // station never shows up on a network map before its moment.
+#ifdef MESH25_NOBEACONS
+    // ./build.sh --drill --nobeacons: NO automatic beacons, whatever the Beacon
+    // menu says - for recorded drills, where every beacon must come from a cue
+    // or Ctrl+B so a station never shows up on a map before its moment.
     return;
+#endif
+#ifdef MESH25_DRILL
+    // Drill build: the Beacon menu applies (beacons are part of bench tests),
+    // except while a stress test runs (they would skew the measurement).
+    if (drillActive()) return;
 #endif
     if (!m_beaconEnabled || !m_ready || !m_engine)
         return;
@@ -2010,6 +3035,15 @@ void MainWindow::startBeaconIfEnabled()
     cmd.insert("gpsTime", gpsFixFresh());   // Slice 7: GPS → aligned-slot beacons
     engineCommand(cmd);
     m_beaconUsedGps = gpsFixFresh();
+}
+
+bool MainWindow::drillActive() const
+{
+#ifdef MESH25_DRILL
+    return m_stressFile || m_stressArmed;     // only a stress test pauses beacons
+#else
+    return false;
+#endif
 }
 
 void MainWindow::toggleBeacon(bool on)
@@ -2255,18 +3289,8 @@ void MainWindow::onRosterActivated()
         openDmTo(call);
         return;
     }
-    // A relay-only station → relay a message to it via its parent.
-    const QString via = it->data(0, Qt::UserRole + 2).toString();
-    if (via.isEmpty()) return;
-    bool ok = false;
-    const QString text = QInputDialog::getText(this, "Relay message",
-        QString("Message to %1 via relay %2:").arg(call, via),
-        QLineEdit::Normal, "", &ok).trimmed();
-    if (!ok || text.isEmpty()) return;
-    QJsonObject rc; rc.insert("type", "relay");
-    rc.insert("via", via); rc.insert("target", call); rc.insert("text", text);
-    engineCommand(rc);
-    setStatus(QString("Relaying to %1 via %2…").arg(call, via), "#6cb6ff");
+    // A relay-only station → its room; the path (via its relay) is chosen for us.
+    openDmTo(call);
 }
 
 void MainWindow::upsertStation(const QString &callsign, const QString &comment,
@@ -2277,6 +3301,7 @@ void MainWindow::upsertStation(const QString &callsign, const QString &comment,
     if (!grid.isEmpty()) st.grid = grid;
     if (!neighbors.isEmpty()) st.neighbors = neighbors;
     st.lastHeard = QDateTime::currentDateTime();
+    st.qrt = false;
     refreshRoster();
 }
 
@@ -2290,6 +3315,7 @@ void MainWindow::markHeard(const QString &call)
         return;
     Station &st = m_stations[call];   // creates with empty fields if new
     st.lastHeard = QDateTime::currentDateTime();
+    st.qrt = false;
     refreshRoster();
     if (m_netmap && m_netmap->isVisible())
         pushNetMap();
@@ -2333,6 +3359,7 @@ void MainWindow::refreshRoster()
         QString label = call;
         if (!st.comment.isEmpty()) label += "  —  " + st.comment;
         label += QString("   (%1%2)").arg(age, dist);
+        if (st.qrt) label += "   QRT " + st.qrtAt.toString("HH:mm");
 
         QTreeWidgetItem *top = new QTreeWidgetItem(m_roster);
         top->setText(0, label);
@@ -2340,7 +3367,7 @@ void MainWindow::refreshRoster()
         top->setData(0, Qt::UserRole + 1, "direct");
         top->setToolTip(0, QString("%1%2 — heard %3 ago. Double-click to DM.")
                            .arg(call, st.grid.isEmpty() ? QString() : (" (" + st.grid + ")"), age));
-        if (secs > 1800) top->setForeground(0, QBrush(QColor("#888")));
+        if (secs > 1800 || st.qrt) top->setForeground(0, QBrush(QColor("#888")));
 
         // Children = who this station can relay to: its beaconed neighbours
         // plus anyone discovered via Pathfinder. Exclude us and itself.
@@ -2350,6 +3377,7 @@ void MainWindow::refreshRoster()
         reach.remove(call);
         QList<QString> kids = reach.values();
         std::sort(kids.begin(), kids.end());
+        bool hasHidden = false;
         for (const QString &n : kids) {
             const bool alsoDirect = m_stations.contains(n);
             const bool viaPath = m_pathReach.value(call).contains(n);
@@ -2361,8 +3389,11 @@ void MainWindow::refreshRoster()
             c->setData(0, Qt::UserRole + 1, "relay");
             c->setData(0, Qt::UserRole + 2, call);   // the relay to reach n through
             if (!alsoDirect) c->setForeground(0, QBrush(QColor("#6cb6ff")));
+            if (!alsoDirect) hasHidden = true;
         }
-        top->setExpanded(m_expanded.contains(call));
+        // A station we can only reach through this one must not hide under a
+        // collapsed (+): open it (the operator can still collapse it).
+        top->setExpanded(m_expanded.contains(call) || (hasHidden && !m_collapsedByUser.contains(call)));
     }
     fitRosterWidth();
 }
@@ -2511,11 +3542,14 @@ void MainWindow::markUnread(const QString &channelKey)
 // ---- rendering ------------------------------------------------------------
 
 void MainWindow::appendMessage(const QString &channelKey, const QString &who,
-                               const QString &text, const QString &meta, bool mine)
+                               const QString &text, const QString &meta, bool mine,
+                               const QString &origin, const QString &day, int seq, qint64 at)
 {
     QTextEdit *log = m_logs.value(channelKey, nullptr);
     if (!log) return;
     Msg m; m.who = who; m.text = text; m.meta = meta; m.mine = mine; m.system = false;
+    m.origin = origin; m.day = day; m.seq = seq;
+    m.at = at > 0 ? at : QDateTime::currentMSecsSinceEpoch();
     m_history[channelKey].append(m);
     log->append(msgHtml(m, currentTheme()));
     log->verticalScrollBar()->setValue(log->verticalScrollBar()->maximum());
@@ -2550,3 +3584,153 @@ QString MainWindow::verifyBadge(const QString &verification)
     if (verification == "KeyNotFound") return "? key — fetching…";
     return QString();
 }
+
+#ifdef MESH25_DRILL
+// ---- stress test (drill builds only) ---------------------------------------
+//
+// Same standard as a drill: Shift+Ctrl+L loads a scenario file whose root has
+// a "stress" block on every station, Shift+Ctrl+R rolls ONE of them (the
+// others start when they hear it), Shift+Ctrl+S stops early.
+//   { "stress": { "minutes": 10, "rooms": ["CQ","WX"],
+//                 "interval_s": [3, 10], "drop_percent": 0 } }
+// Each station then sends "STRESS <station> NNN" at random intervals, taking
+// the rooms in turn. Every numbered-chat event is logged to
+// ~/.local/share/liaisonos/mesh25/stress-<station>-<time>.log, which closes
+// 2 minutes after the last line so late recoveries are counted.
+bool MainWindow::loadStress(const QString &file)
+{
+    QFile f(file);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QJsonObject st = QJsonDocument::fromJson(f.readAll()).object().value("stress").toObject();
+    if (st.isEmpty()) return false;
+    if (m_stressFile) { drillLog("stress: a run is in progress - Shift+Ctrl+S first"); return true; }
+    m_stressMinutes = qBound(1, st.value("minutes").toInt(10), 240);
+    const QJsonArray iv = st.value("interval_s").toArray();
+    m_stressMinS = qBound(1, iv.size() > 0 ? iv.at(0).toInt(3) : 3, 600);
+    m_stressMaxS = qBound(m_stressMinS, iv.size() > 1 ? iv.at(1).toInt(10) : 10, 600);
+    m_stressDrop = qBound(0, st.value("drop_percent").toInt(0), 90);
+    m_stressRooms.clear();
+    for (const QJsonValue &v : st.value("rooms").toArray())
+        if (!v.toString().trimmed().isEmpty()) m_stressRooms << v.toString().trimmed().toUpper();
+    if (m_stressRooms.isEmpty()) m_stressRooms << "CQ";
+    m_stressArmed = true;
+    drillLog(QString("stress: loaded %1 - %2 min, rooms %3, every %4-%5 s, drop %6%; Shift+Ctrl+R to roll")
+             .arg(QFileInfo(file).fileName()).arg(m_stressMinutes).arg(m_stressRooms.join(','))
+             .arg(m_stressMinS).arg(m_stressMaxS).arg(m_stressDrop));
+    return true;
+}
+
+void MainWindow::startStress()
+{
+    m_stressArmed = false;
+    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    QDir().mkpath(dir);
+    const QString me = m_me.isEmpty() ? QStringLiteral("unknown") : m_me;
+    m_stressFile = new QFile(QString("%1/stress-%2-%3.log").arg(dir, me,
+                     QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss")), this);
+    if (!m_stressFile->open(QIODevice::WriteOnly | QIODevice::Text)) {
+        drillLog("stress: cannot write " + m_stressFile->fileName());
+        delete m_stressFile; m_stressFile = nullptr;
+        return;
+    }
+    QJsonObject drop;
+    drop.insert("type", "drill-drop");
+    drop.insert("percent", m_stressDrop);
+    sendCmd(drop);
+    m_stressCount = 0;
+    m_stressEnd = QDateTime::currentMSecsSinceEpoch() + m_stressMinutes * 60000LL;
+    m_stressFile->write(QString("#\tstation\t%1\tstart\t%2\tminutes\t%3\tdrop\t%4\n")
+                        .arg(me).arg(QDateTime::currentMSecsSinceEpoch()).arg(m_stressMinutes)
+                        .arg(m_stressDrop).toUtf8());
+    m_stressFile->flush();
+    for (const QString &r : m_stressRooms) if (r != "CQ") joinRoom(r);
+    if (!m_stressTimer) {
+        m_stressTimer = new QTimer(this);
+        m_stressTimer->setSingleShot(true);
+        connect(m_stressTimer, &QTimer::timeout, this, &MainWindow::stressTick);
+    }
+    m_stressTimer->start(QRandomGenerator::global()->bounded(m_stressMinS * 1000, m_stressMaxS * 1000 + 1));
+    drillLog("stress: rolling -> " + m_stressFile->fileName());
+}
+
+void MainWindow::stopStress()
+{
+    if (m_stressArmed && !m_stressFile) {
+        m_stressArmed = false; drillLog("stress: unloaded");
+        if (!drillActive()) startBeaconIfEnabled();
+        return;
+    }
+    if (m_stressEnd == 0) { stressFinish(); return; }   // in the 2-min tail: close the log now
+    m_stressEnd = 0;
+    if (m_stressTimer) m_stressTimer->stop();
+    drillLog("stress: stopped, log closes in 2 min");
+    QTimer::singleShot(120000, this, [this]{ stressFinish(); });
+}
+
+void MainWindow::stressTick()
+{
+    if (!m_stressFile || m_stressEnd == 0) return;
+    if (QDateTime::currentMSecsSinceEpoch() >= m_stressEnd) {
+        m_stressEnd = 0;
+        drillLog("stress: done sending, log closes in 2 min");
+        QTimer::singleShot(120000, this, [this]{ stressFinish(); });
+        return;
+    }
+    ++m_stressCount;
+    const QString room = m_stressRooms.at((m_stressCount - 1) % m_stressRooms.size());
+    QJsonObject cmd;
+    cmd.insert("type", "tx");
+    cmd.insert("to", room);
+    cmd.insert("text", QString("STRESS %1 %2").arg(m_me).arg(m_stressCount, 3, 10, QChar('0')));
+    sendCmd(cmd);
+    m_stressTimer->start(QRandomGenerator::global()->bounded(m_stressMinS * 1000, m_stressMaxS * 1000 + 1));
+}
+
+void MainWindow::stressFinish()
+{
+    if (!m_stressFile) return;
+    m_stressFile->write(QString("#\tend\t%1\n").arg(QDateTime::currentMSecsSinceEpoch()).toUtf8());
+    m_stressFile->close();
+    drillLog("stress: log closed " + m_stressFile->fileName());
+    m_stressFile->deleteLater();
+    m_stressFile = nullptr;
+    if (!drillActive()) startBeaconIfEnabled();   // test over: Beacon menu applies again
+}
+
+// One TSV line per numbered-chat event:
+//   ms  type  from  channel  day  seq  late  via  extra
+void MainWindow::stressLog(const QString &type, const QJsonObject &o)
+{
+    static const QStringList wanted = { "tx", "rx", "chat-gap", "chat-lost", "chat-request",
+                                        "chat-resent", "drill-dropped", "qrt",
+                                        "recovery-skipped", "queued", "unqueued", "channel" };
+    if (!wanted.contains(type)) return;
+    QString from = o.value("from").toString();
+    QString extra;
+    if (type == "tx") from = m_me;
+    if (type == "rx" || type == "tx") extra = o.value("message").toString();
+    if (type == "chat-request") {
+        QStringList n;
+        for (const QJsonValue &v : o.value("seqs").toArray()) n << v.toString();
+        extra = n.join(',');
+    }
+    if (type == "chat-resent" || type == "recovery-skipped") extra = o.value("key").toString();
+    if (type == "queued" || type == "unqueued") extra = o.value("message").toString();
+    if (type == "channel")
+        extra = QString("%1|%2|%3|%4|%5|%6").arg(o.value("state").toString())
+                    .arg(o.value("occupancy").toInt()).arg(o.value("holes").toInt())
+                    .arg(o.value("active").toInt()).arg(o.value("allowance").toInt())
+                    .arg(o.value("waiting").toInt());
+    const QStringList f = {
+        QString::number(QDateTime::currentMSecsSinceEpoch()), type, from,
+        o.value("channel").toString(), o.value("day").toString(),
+        QString::number(o.value("seq").toInt()), o.value("late").toBool() ? "1" : "0",
+        o.value("via").toString(), extra,
+        QString::number((qint64) o.value("waited").toDouble()),
+        QString::number(o.value("bundle").toInt()) };
+    QString line = f.join('\t');
+    line.replace('\n', ' ');
+    m_stressFile->write((line + '\n').toUtf8());
+    m_stressFile->flush();
+}
+#endif

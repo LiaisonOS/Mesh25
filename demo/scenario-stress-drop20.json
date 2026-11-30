@@ -1,0 +1,9 @@
+{
+  "title": "Numbered-chat stress test - real RF + 20% of incoming chat thrown away",
+  "stress": {
+    "minutes": 10,
+    "rooms": ["CQ", "WX"],
+    "interval_s": [3, 10],
+    "drop_percent": 20
+  }
+}

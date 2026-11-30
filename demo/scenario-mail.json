@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "title": "Mail round - 2 check-ins, 2 replies, 2 answers (6 mails)",
+  "author": "Sylvain Deguire (VA2OPS)",
+  "notes": [
+    "Three stations, direct mail (no mesh): VA2GWM and VE2GWM each mail VA2OPS-1,",
+    "VA2OPS-1 replies to both, and both answer the reply - 6 mails in all.",
+    "Load this file on all 3 stations (Shift+Ctrl+L). ROLL VA2GWM, then VE2GWM",
+    "(Shift+Ctrl+R on each). VE2GWM mails 45 s after its roll. VA2OPS-1 is not rolled:",
+    "it answers when the mails arrive. Every later step waits for a MAIL, and mails",
+    "are retried every minute until receipted, so a missed frame only delays the round.",
+    "On screen (drill build): each mail is TYPED in the real Compose window and sent;",
+    "a reply first selects the received mail in the Inbox. A station that receives",
+    "a mail brings its Mail window forward and opens it. Sent shows the mail pending,",
+    "then delivered when its receipt comes back; with no receipt it is retried every",
+    "minute.",
+    "Before a take: open nothing - the Mail windows come up on their own. To run it",
+    "again, just reload and roll (each run gets fresh mail ids)."
+  ],
+  "room": "CQ",
+  "abort_phrase": "STOP NET",
+  "limits": {
+    "max_tx_per_station_per_minute": 4,
+    "cue_timeout_seconds": 300
+  },
+  "cast": [
+    { "station": "VA2GWM",   "role": "Mails first - ROLL THIS ONE" },
+    { "station": "VE2GWM",   "role": "Mails second, 45 s after its roll - ROLL THIS ONE TOO" },
+    { "station": "VA2OPS-1", "role": "Receives both, replies to both" }
+  ],
+  "scenes": [
+    {
+      "scene": 1,
+      "name": "Two check-ins to VA2OPS-1",
+      "cues": [
+        {
+          "id": "m1",
+          "station": "VA2GWM",
+          "note": "ROLL THIS ONE.",
+          "action": {
+            "type": "mail",
+            "to": "VA2OPS-1",
+            "id": "mx1gwm",
+            "subject": "Check-in VA2GWM",
+            "body": "Good evening, VA2GWM checking in from home. Battery full, antenna on the roof, all good here. Standing by for the net. 73"
+          }
+        },
+        {
+          "id": "m2",
+          "station": "VE2GWM",
+          "note": "ROLL THIS ONE TOO, right after VA2GWM. Mails 45 s after the roll.",
+          "delay_ms": 45000,
+          "action": {
+            "type": "mail",
+            "to": "VA2OPS-1",
+            "id": "mx1ve",
+            "subject": "Check-in VE2GWM",
+            "body": "Hello, VE2GWM checking in. Running on the HT tonight, signal looks fine on my side. Ready for traffic. 73"
+          }
+        }
+      ]
+    },
+    {
+      "scene": 2,
+      "name": "VA2OPS-1 replies to both",
+      "cues": [
+        {
+          "id": "r1",
+          "station": "VA2OPS-1",
+          "note": "Waits until both check-ins are in (VE2GWM's is the second).",
+          "expect": { "event": "mail", "from": "VE2GWM", "contains": "Check-in VE2GWM" },
+          "delay_ms": 30000,
+          "action": {
+            "type": "mail",
+            "to": "VA2GWM",
+            "id": "mx2r1",
+            "subject": "Re: Check-in VA2GWM",
+            "body": "Thanks VA2GWM, your check-in is logged. Please confirm you can take a short bulletin later this evening. 73"
+          }
+        },
+        {
+          "id": "r2",
+          "station": "VA2OPS-1",
+          "note": "Second reply, once the first has been typed and sent.",
+          "delay_ms": 30000,
+          "action": {
+            "type": "mail",
+            "to": "VE2GWM",
+            "id": "mx2r2",
+            "subject": "Re: Check-in VE2GWM",
+            "body": "Thanks VE2GWM, check-in logged. Can you keep the HT on this frequency for the next hour? 73"
+          }
+        }
+      ]
+    },
+    {
+      "scene": 3,
+      "name": "Both answer the reply",
+      "cues": [
+        {
+          "id": "a1",
+          "station": "VA2GWM",
+          "expect": { "event": "mail", "from": "VA2OPS-1", "contains": "Re: Check-in VA2GWM" },
+          "delay_ms": 25000,
+          "action": {
+            "type": "mail",
+            "to": "VA2OPS-1",
+            "id": "mx3gwm",
+            "subject": "Re: Check-in VA2GWM",
+            "body": "Thanks! Confirmed, I can take the bulletin. Ready when you are. 73"
+          }
+        },
+        {
+          "id": "a2",
+          "station": "VE2GWM",
+          "expect": { "event": "mail", "from": "VA2OPS-1", "contains": "Re: Check-in VE2GWM" },
+          "delay_ms": 40000,
+          "action": {
+            "type": "mail",
+            "to": "VA2OPS-1",
+            "id": "mx3ve",
+            "subject": "Re: Check-in VE2GWM",
+            "body": "Thanks! Copy, I'll stay on this frequency for the hour. 73"
+          }
+        },
+        {
+          "id": "o2",
+          "station": "VA2OPS-1",
+          "note": "Observation only: VE2GWM's answer, the last mail, arrives - round complete.",
+          "expect": { "event": "mail", "from": "VE2GWM", "contains": "stay on this frequency" },
+          "action": { "type": "none" }
+        }
+      ]
+    }
+  ]
+}

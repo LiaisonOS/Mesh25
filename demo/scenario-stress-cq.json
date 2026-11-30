@@ -1,0 +1,9 @@
+{
+  "title": "Numbered-chat flood - one room (CQ) so waiting lines can share a frame",
+  "stress": {
+    "minutes": 10,
+    "rooms": ["CQ"],
+    "interval_s": [3, 10],
+    "drop_percent": 0
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "title": "Numbered-chat stress test - busy but realistic net (a line every 15-30 s per station)",
+  "stress": {
+    "minutes": 15,
+    "rooms": ["CQ", "WX"],
+    "interval_s": [15, 30],
+    "drop_percent": 0
+  }
+}

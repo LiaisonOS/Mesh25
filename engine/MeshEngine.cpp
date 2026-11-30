@@ -5,6 +5,8 @@
 // "\x01B" would greedily eat the 'B' as a hex digit. Octal is fixed-length.
 //
 #include "MeshEngine.h"
+#include <climits>
+#include "../app/Geo.h"
 #include "KissTnc.h"
 #include "Keystore.h"
 #include "Packet.h"
@@ -17,6 +19,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QStandardPaths>
+#include <QTimeZone>
 #include <algorithm>
 #include <cmath>
 
@@ -47,8 +50,79 @@ static const QString PFQ_PREFIX   = QStringLiteral("\001PFQ\001");
 static const QString PFR_PREFIX   = QStringLiteral("\001PFR\001");
 static const QString RLY_PREFIX   = QStringLiteral("\001RLY\001");
 static const QString RMSG_PREFIX  = QStringLiteral("\001RMSG\001");
+// DM delivery ACK: "<to><SEP><acker><SEP><day><SEP><n,n,...>" (unsigned, like RREQ)
+static const QString DACK_PREFIX  = QStringLiteral("\001DACK\001");
+static const int DM_ACK_WAIT_MS = 25000;     // wait for a DM ACK before resending...
+static const int DM_ACK_RELAY_EXTRA_MS = 20000;   // ...longer through a relay (two hops each way)
+static const int DM_MAX_RETRIES = 3;
+static const int DM_HOP_WAIT_MS = 12000;     // through a relay: it should be heard passing the line on by then         // resends after the first try, then "not delivered"
 static const QString MESH_PREFIX  = QStringLiteral("\001MESH\001");
 static const QString MESH_ACK_PREFIX = QStringLiteral("\002MACK\002");
+// Traceroute over the mesh: the request floods to the destination, which
+// answers with the path it came by; the answer's own path is the way back.
+static const QString TRQ_PREFIX = QStringLiteral("\002TRQ\002");   // <tid>
+static const QString TRP_PREFIX = QStringLiteral("\002TRP\002");   // <tid><SEP><forward path>
+static const int TRACE_TIMEOUT_MS = 90000;
+// Numbered chat: \001C\001<origin>|<room>|<MMDDhhmmss>|<seq>|<text> (UTC; the
+// time places a late line among the others; a bare MMDD is accepted). The header sits
+// inside the signed text, so a resend by any station still verifies against
+// the real author.
+static const QString CHAT_PREFIX  = QStringLiteral("\001C\001");
+// Several waiting lines of one author can share a frame (and its signature):
+// the lines, each with its own header, joined by an RS control character.
+static const QChar   LINE_SEP(0x1E);
+static const int     BUNDLE_MAX_LINES = 4, BUNDLE_MAX_INFO = 250;   // default; a weak TNC sets less
+// A request lists everything one station is missing, across authors and
+// rooms: <origin>|<room>|<MMDD>|<seq,seq>;<origin>|<room>|... It is sent
+// unsigned - the resend it triggers carries the author's own signature.
+static const QString RREQ_PREFIX  = QStringLiteral("\001RREQ\001");
+static const int REQ_MAX_ENTRIES = 8, REQ_MAX_CHARS = 200;
+static const QString QRT_ADDR     = QStringLiteral("QRT");
+// Range test: numbered pings to everyone, with the sender's position at the
+// time: <run><SEP><n><SEP><of><SEP><position "lat,lon" or grid>.
+static const QString RANGE_ADDR   = QStringLiteral("RANGE");
+static const QString RT_PREFIX    = QStringLiteral("\001RT\001");
+static const QString QRT_PREFIX   = QStringLiteral("\001QRT\001");   // <room>:<MMDD>:<last>,...
+static const int REQ_DELAY_MIN = 2000, REQ_DELAY_MAX = 8000;        // first ask after a gap
+static const int REQ_URGENT_MIN = 1000, REQ_URGENT_MAX = 3000;      // gap seen in a QRT
+static const int REQ_RETRY_MIN = 15000, REQ_RETRY_MAX = 20000;      // between asks
+static const int REQ_MAX_TRIES = 3;
+static const qint64 REQ_GIVE_UP_MS = 5 * 60 * 1000;   // a hole never asked for (busy) ends too
+static const int ANSWER_AUTHOR_MIN = 500, ANSWER_AUTHOR_MAX = 2000;
+static const int ANSWER_OTHER_MIN = 10000, ANSWER_OTHER_MAX = 14000; // others wait for the author
+static const qint64 HELD_KEEP_MS = 26LL * 3600 * 1000;
+static const int QRT_REPEAT_MS = 2500;
+// Recovery traffic yields to the channel: it waits for a quiet moment (up to
+// RECOVERY_DEFER_MS), and above BUSY_FRAMES_PER_MIN its delays stretch, up to
+// BUSY_MAX_SCALE times, so on a congested net it doesn't add to the collisions.
+static const int RECOVERY_DEFER_MS = 20000;
+static const int BUSY_FRAMES_PER_MIN = 20;
+static const double BUSY_MAX_SCALE = 4.0;
+// Pacing. A station measures how much of the last minute the frequency was in
+// use (from the size of every frame heard and sent) and how many lines are
+// going missing, and from that:
+//   Normal     a line leaves the moment Send is pressed (as always)
+//   Busy       a line waits for a clear moment, within this station's share
+//   Congested  lines are being lost: the share is halved until it calms down
+// The share then grows back by itself while the frequency stays calm. These
+// thresholds are starting points, tuned from the stress runs.
+static const int    TXDELAY_EST_MS = 300, AX25_OVERHEAD = 20;
+static const double OCC_BUSY_IN = 0.45, OCC_BUSY_OUT = 0.30;   // a normal 3-station net peaks ~38%
+static const double OCC_CONG_IN = 0.60, OCC_CONG_OUT = 0.45;
+static const int    HOLES_CONG_IN = 3, HOLES_CONG_OUT = 1;
+static const double TARGET_UTIL = 0.5;                 // fair-share target of the air
+static const int    AIR_WINDOW_MS = 30000;             // how far back "busy" looks
+static const int    ALLOW_MAX = 15000, ALLOW_MIN = 2000, ALLOW_STEP = 1500;   // ms of air per window
+static const int    CHAN_EVAL_MS = 5000, OUTBOX_TICK_MS = 250, OUTBOX_MAX_WAIT_MS = 90000;
+static const int    CLEAR_RELEASE_MS = 10000;           // frequency silent this long: just go
+// Listen before talk, on every line: like voice, wait for the other station to
+// unkey - the others silent LBT_CLEAR_MS, plus a random pause up to
+// LBT_JITTER_MS so two stations that were both waiting don't key together.
+static const int    LBT_CLEAR_MS = 2000, LBT_JITTER_MS = 1000;
+// We only learn someone transmitted once their whole frame is decoded, ~1.6 s
+// after they keyed up - we can't hear a carrier. So stations waiting for the
+// same gap pick a random SLOT one frame long; two collide only on the same slot.
+static const int    SLOT_MS = 1800, SLOT_MAX = 8;
 
 static const int HEARD_WINDOW_S = 30 * 60;
 static const int QUIET_GAP_MS = 2000, MAX_DEFER_MS = 8000;
@@ -56,12 +130,22 @@ static const int TX_CAPACITY = 6, TX_REFILL_MS = 10000;
 static const int MESH_MAX_HOPS = 2;
 static const int MESH_JITTER_MIN = 500, MESH_JITTER_MAX = 3000, MESH_JITTER_FLOOR = 300;
 static const int SLOT_WIDTH_MS = 5000, BEACON_WARMUP_MS = 8000;
+static const int LINK_FAILS_DOWN = 2;      // route health: a link that lost 2 DMs is left out of routes until seen working
+static const qint64 LINK_TTL_MS = 2LL * 3600 * 1000;   // a link unseen for 2 h is forgotten
 static const int BEACON_WARMUP_SPREAD = 20000, BEACON_TARGET_DENSITY = 8;
 static const int MAIL_SUBJ_MAX = 60, MAIL_BODY_MAX = 500;
 static const qint64 PARK_ANNOUNCE_MS = 5 * 60 * 1000;
 static const qint64 PUSH_COOLDOWN_MS = 2 * 60 * 1000;   // don't re-push the same item < 2 min
 
-struct PacedState { QString dest, payload; bool urgent; qint64 deadline; };
+struct PacedState {
+    QString dest, payload; bool urgent; qint64 deadline;
+    QByteArray raw;          // a resend: these exact bytes, not a new signed frame
+    QString heardKey;        // ...dropped if this line is heard on the air meanwhile
+    qint64 askedAt = 0;
+    bool recovery = false;   // a request or resend: needs TX budget, never forced
+    QList<QPair<QString, QList<int>>> reqs;   // a request: each stream and the numbers it asks for
+    QString relayOrigin;     // a room relay (author's line passed on): reported when really sent
+};
 
 static QString verName(Keystore::Verification v)
 {
@@ -102,6 +186,17 @@ void MeshEngine::start()
     m_refillTimer->start();
 
     loadParked();
+    loadSeq();
+
+    m_allowMs = ALLOW_MAX;
+    m_maxFrame = BUNDLE_MAX_INFO;
+    m_chanTimer = new QTimer(this);
+    m_chanTimer->setInterval(CHAN_EVAL_MS);
+    connect(m_chanTimer, &QTimer::timeout, this, [this]{ evaluateChannel(); });
+    m_chanTimer->start();
+    m_outTimer = new QTimer(this);
+    m_outTimer->setInterval(OUTBOX_TICK_MS);
+    connect(m_outTimer, &QTimer::timeout, this, [this]{ pumpOutbox(); });
     // callsign = signing identity (base). ssid/addr = this STATION. The GUI
     // needs the addr to know what it is on the air, e.g. VA2OPS-2.
     emitEvent("ready", {{"callsign", m_call}, {"ssid", m_ssid},
@@ -130,16 +225,45 @@ QString MeshEngine::randId(const QString &prefix)
 { return prefix + QString::number(QRandomGenerator::global()->generate(), 36).right(6); }
 
 // ---- send path -------------------------------------------------------------
-void MeshEngine::rawSend(const QString &dest, const QString &payload)
+QByteArray MeshEngine::buildFrame(const QString &payload) const
 {
     mesh25::Packet p;
     p.message = payload.toStdString();
-    if (m_signDefault && m_ks && m_ks->hasPrivateKey(m_call.toStdString())) {
+    if (m_signDefault && m_ks && m_ks->hasPrivateKey(m_call.toStdString())
+        && !payload.startsWith(RREQ_PREFIX)) {
         try { p.signature = m_ks->sign(m_call.toStdString(), p.message); } catch (...) {}
     }
     auto bytes = p.assemble();
-    m_tnc->send(myAddr(), dest,
-                QByteArray(reinterpret_cast<const char *>(bytes.data()), (int)bytes.size()));
+    return QByteArray(reinterpret_cast<const char *>(bytes.data()), (int)bytes.size());
+}
+
+void MeshEngine::rawSend(const QString &dest, const QString &payload)
+{
+    const QByteArray info = buildFrame(payload);
+    if (!m_tnc->send(myAddr(), dest, info))
+        // Never silent: the TNC is not there or not in KISS - say so.
+        emitEvent("tx-failed", {{"to", dest}, {"why", m_tnc->status()}});
+    noteAir(info.size(), true, payload.startsWith(CHAT_PREFIX));
+    // Keep our own numbered chat exactly as sent, to answer a resend request:
+    // every line of a shared frame points at that frame.
+    if (payload.startsWith(CHAT_PREFIX))
+        for (const QString &line : payload.split(LINE_SEP)) {
+            ChatHdr h;
+            if (parseChat(line, h))
+                holdFrame(h.origin + '|' + h.room + '|' + h.day + '|' + QString::number(h.seq), info);
+        }
+}
+
+void MeshEngine::markOnAir(const QByteArray &info)
+{
+    try {
+        const auto pk = mesh25::Packet::disassemble(std::vector<uint8_t>(info.begin(), info.end()));
+        for (const QString &line : QString::fromStdString(pk.message).split(LINE_SEP)) {
+            ChatHdr h;
+            if (parseChat(line, h))
+                m_lastOnAir.insert(h.origin + '|' + h.room + '|' + h.day + '|' + QString::number(h.seq), now());
+        }
+    } catch (...) {}
 }
 
 void MeshEngine::sendPaced(const QString &dest, const QString &payload, bool urgent)
@@ -148,12 +272,54 @@ void MeshEngine::sendPaced(const QString &dest, const QString &payload, bool urg
 }
 void MeshEngine::pacedAttempt(PacedState *st)
 {
+    if (!st->heardKey.isEmpty() && m_lastOnAir.value(st->heardKey, 0) > st->askedAt) {
+        if (!st->relayOrigin.isEmpty())             // waiting for a clear channel, heard a copy
+            emitEvent("room-relay-cancelled", {{"line", st->heardKey}, {"queued", true}});
+        delete st;                                   // another station resent it first
+        return;
+    }
     const qint64 n = now();
     const bool forced = n >= st->deadline;
     const bool quiet  = (n - m_lastHeardTs) >= QUIET_GAP_MS;
-    if (st->urgent || forced || (quiet && m_txTokens > 0)) {
+    // Recovery traffic is capped by the TX budget: past its deadline with no
+    // budget left it is skipped (a request is retried by its own timer), so
+    // on a saturated channel it can't add to the load.
+    if (st->recovery && forced && m_txTokens <= 0) {
+        emitEvent("recovery-skipped", {{"key", st->heardKey}});
+        delete st;
+        return;
+    }
+    if (st->recovery ? (m_txTokens > 0 && m_outbox.isEmpty() && (quiet || forced))
+                     : (st->urgent || forced || (quiet && m_txTokens > 0))) {
         if (!st->urgent && m_txTokens > 0) m_txTokens--;
-        rawSend(st->dest, st->payload);
+        if (!st->raw.isEmpty()) {
+            if (!m_tnc->send(myAddr(), st->dest, st->raw))   // the original frame, unchanged
+                emitEvent("tx-failed", {{"to", st->dest}, {"why", m_tnc->status()}});
+            noteAir(st->raw.size(), true, false);
+            markOnAir(st->raw);              // a shared frame answers for all its lines
+            if (!st->relayOrigin.isEmpty()) {
+                m_lastOnAir.insert(st->heardKey, n);
+                emitEvent("room-relayed", {{"origin", st->relayOrigin}, {"room", st->dest}, {"line", st->heardKey}});
+            } else if (!st->heardKey.isEmpty()) {
+                m_lastOnAir.insert(st->heardKey, n);
+                emitEvent("chat-resent", {{"key", st->heardKey}});
+            }
+        } else {
+            rawSend(st->dest, st->payload);
+            if (!st->reqs.isEmpty()) {               // a request really went out: count it
+                QStringList nums;
+                QString firstFrom, firstChannel;
+                for (const auto &r : st->reqs) {
+                    auto it = m_streams.find(r.first);
+                    if (it == m_streams.end()) continue;
+                    if (firstFrom.isEmpty()) { firstFrom = it->origin; firstChannel = it->channel; }
+                    for (int q : r.second)
+                        if (it->missing.contains(q)) { it->missing[q]++; nums << QString::number(q); }
+                }
+                emitEvent("chat-request", {{"from", firstFrom}, {"channel", firstChannel},
+                          {"seqs", nums}, {"streams", st->reqs.size()}, {"load", channelLoad()}});
+            }
+        }
         delete st;
         return;
     }
@@ -161,11 +327,54 @@ void MeshEngine::pacedAttempt(PacedState *st)
 }
 
 // ---- receive ---------------------------------------------------------------
+#ifdef MESH25_DRILL
+bool MeshEngine::isDeafTo(const QString &source)
+{
+    if (!m_deafLoaded) {
+        m_deafLoaded = true;
+        QStringList raw = qEnvironmentVariable("MESH25_DEAF").split(',', Qt::SkipEmptyParts);
+        QFile f(QDir::homePath() + "/.local/share/liaisonos/mesh25/drill-deaf.txt");
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+            raw += QString::fromUtf8(f.readAll()).split(QRegularExpression("[\\s,]+"), Qt::SkipEmptyParts);
+        for (const QString &c : raw) {
+            const QString u = c.trimmed().toUpper();
+            if (!u.isEmpty() && !u.startsWith('#') && !m_deaf.contains(u)) m_deaf << u;
+        }
+        if (!m_deaf.isEmpty()) emitEvent("drill-deaf", {{"calls", m_deaf}});
+    }
+    if (m_deaf.isEmpty()) return false;
+    const QString s = source.trimmed().toUpper();
+    for (const QString &d : m_deaf)
+        if (s == d || (!d.contains('-') && baseOf(s) == d)) return true;
+    return false;
+}
+#endif
+
 void MeshEngine::onFrame(const QString &source, const QString &dest,
                          const QStringList & /*path*/, const QByteArray &info)
 {
+#ifdef MESH25_DRILL
+    // Drill: transmitted directly by a station we play deaf to -> never heard.
+    if (isDeafTo(source)) return;
+#endif
+    // A station our last beacon did not list: tell the net soon (who we hear
+    // is how others learn routes and who needs a room relay) - at most one
+    // early beacon every 2 min, after a random pause.
+    // Within 2 min of our last beacon the early one is postponed to the end of
+    // those 2 min, never dropped (else the station waits a whole interval).
+    if (m_beaconEnabled && m_beaconTimer && !m_lastBeaconNeigh.contains(source.toUpper())) {
+        m_lastBeaconNeigh.insert(source.toUpper());    // once per new station
+        const qint64 holdoff = std::max<qint64>(0, m_lastBeaconTs + 120000 - now());
+        const int delay = (int)holdoff + 5000 + (int)QRandomGenerator::global()->bounded(15000);
+        const int left = m_beaconTimer->remainingTime();
+        if (left < 0 || left > delay + 5000)           // only ever brings the beacon forward
+            scheduleBeacon(delay);
+    }
     m_heard.insert(source.toUpper(), now());
     m_lastHeardTs = now();
+    m_rxTimes.append(m_lastHeardTs);
+    channelLoad();                                   // trims the window
+    noteAir(info.size(), false, false);
 
     QString message;
     QString verification = "NotSigned";
@@ -173,8 +382,13 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
         auto pkt = mesh25::Packet::disassemble(
             std::vector<uint8_t>(info.begin(), info.end()));
         message = QString::fromStdString(pkt.message);
+        // Numbered chat names its author inside the signed text: a resend
+        // relayed by another station is checked against that author.
+        QString signer = source;
+        ChatHdr hdr;
+        if (message.startsWith(CHAT_PREFIX) && parseChat(message, hdr)) signer = hdr.origin;
         if (!pkt.signature.empty()) {
-            const QString srcBase = baseOf(source);
+            const QString srcBase = baseOf(signer);
             const auto ver = m_ks ? m_ks->verify(srcBase.toStdString(), pkt.message, pkt.signature)
                                   : Keystore::Verification::KeyNotFound;
             verification = verName(ver);
@@ -183,12 +397,27 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
                 verification = "Seen";
             // We don't have this station's key yet → auto-fetch it (throttled).
             if (ver == Keystore::Verification::KeyNotFound)
-                requestKey(source);
+                requestKey(signer);
         }
     } catch (...) {
         return;   // not a Mesh25 packet / corrupt — ignore
     }
-    processMessage(source, dest, message, verification);
+#ifdef MESH25_DRILL
+    // Stress tests: a share of incoming chat lines (originals and resends) is
+    // thrown away on top of real RF losses - set by the stress scenario
+    // (drill-drop command) or MESH25_DROP=<percent>.
+    if (m_dropPct < 0) m_dropPct = qEnvironmentVariableIntValue("MESH25_DROP");
+    if (m_dropPct > 0 && message.startsWith(CHAT_PREFIX)
+        && (int)QRandomGenerator::global()->bounded(100) < m_dropPct) {
+        ChatHdr d;
+        if (parseChat(message, d))
+            emitEvent("drill-dropped", {{"from", d.origin}, {"channel", d.room},
+                      {"day", d.day}, {"seq", d.seq}});
+        return;
+    }
+#endif
+    noteLink(source, myAddr());                  // we heard it: source -> us
+    processMessage(source, dest, message, verification, info);
 
     // Proactive push on NORMAL traffic (beacon/chat/mesh/mail): if we hold mail
     // for a station we just heard, send it — no request needed. But if the
@@ -213,8 +442,74 @@ void MeshEngine::maybePushParked(const QString &fullCall)
 }
 
 void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
-                                const QString &message, const QString &verification)
+                                const QString &message, const QString &verification,
+                                const QByteArray &info)
 {
+    // --- DM delivery ACK ---
+    if (message.startsWith(DACK_PREFIX)) {
+        const QStringList p = message.mid(DACK_PREFIX.size()).split(SEP);
+        const QString to = p.value(0).toUpper(), acker = p.value(1).toUpper(), day = p.value(2);
+        if (isMeAddr(to)) {                                    // an ACK for our DM lines
+            for (const QString &n : p.value(3).split(',', Qt::SkipEmptyParts)) {
+                const QString key = acker + '|' + day + '|' + n;
+                if (!m_dmPend.contains(key)) continue;         // already acked / given up
+                DmPend d = m_dmPend.take(key);
+                if (d.timer) { d.timer->stop(); d.timer->deleteLater(); }
+                if (d.hopTimer) { d.hopTimer->stop(); d.hopTimer->deleteLater(); }
+                // Delivered: the way it went works (route health back to good).
+                if (d.via.isEmpty()) noteLink(myAddr(), acker);
+                else { noteLink(myAddr(), d.via); noteLink(d.via, acker); }
+                emitEvent("dm-acked", {{"channel", acker}, {"day", day}, {"seq", n.toInt()},
+                          {"tries", d.tries + 1}, {"via", fromStr}});
+            }
+        } else if (isMeAddr(toCall) && !to.isEmpty()) {       // we are the relay: pass it on
+            pacedAttempt(new PacedState{ to, QString(), false, now() + MAX_DEFER_MS, info });
+            emitEvent("dm-forwarded", {{"kind", "ack"}, {"from", acker}, {"to", to}});
+        }
+        return;
+    }
+    // --- Numbered chat, resend requests, sign-off ---
+    if (message.startsWith(CHAT_PREFIX)) {
+        // A DM line sent TO us for another station: we are its relay. Pass the
+        // exact frame on (its author's signature stays valid).
+        {
+            ChatHdr h0;
+            const QString first = message.split(LINE_SEP).value(0);
+            if (isMeAddr(toCall) && parseChat(first, h0) && !isMeAddr(h0.room)
+                && h0.room != "CQ" && !m_joined.contains(h0.room) && h0.origin != m_addr) {
+                pacedAttempt(new PacedState{ h0.room, QString(), false, now() + MAX_DEFER_MS, info });
+                emitEvent("relayed-out", {{"origin", h0.origin}, {"target", h0.room}});
+                emitEvent("dm-forwarded", {{"kind", "line"}, {"from", h0.origin}, {"to", h0.room},
+                          {"seq", h0.seq}});
+                return;
+            }
+        }
+        // One line, or several lines of one author sharing the frame.
+        QString author;
+        for (const QString &line : message.split(LINE_SEP)) {
+            ChatHdr h;
+            if (!parseChat(line, h)) continue;
+            if (author.isEmpty()) author = h.origin;
+            if (h.origin != author) continue;    // one frame, one signer
+            handleChat(fromStr, toCall, h, info, verification);
+        }
+        return;
+    }
+    if (message.startsWith(RREQ_PREFIX)) {
+        handleRequest(fromStr, toCall, message.mid(RREQ_PREFIX.size()));
+        return;
+    }
+    if (baseOf(toCall) == RANGE_ADDR && message.startsWith(RT_PREFIX)) {
+        const QStringList p = message.mid(RT_PREFIX.size()).split(SEP);
+        emitEvent("range-rx", {{"from", fromStr}, {"run", p.value(0)}, {"n", p.value(1).toInt()},
+                  {"of", p.value(2).toInt()}, {"pos", p.value(3)}, {"verification", verification}});
+        return;
+    }
+    if (baseOf(toCall) == QRT_ADDR && message.startsWith(QRT_PREFIX)) {
+        handleQrt(fromStr, message.mid(QRT_PREFIX.size()));
+        return;
+    }
+
     // --- Public-key exchange ---
     // Someone asks for a public key.  KEYR carries <callsign>\x01<pubhex> so a
     // station can GOSSIP keys it holds for others (relay across a partial mesh).
@@ -222,6 +517,32 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         if (!m_ks) return;
         const QString myPub = QString::fromStdString(m_ks->myPublicKey());
         const QString req = fromStr;
+        // A request for ONE station's key (over a relay, or net-wide).
+        const QString wanted = message.mid(KEYQ_PREFIX.size()).trimmed().toUpper();
+        if (!wanted.isEmpty()) {
+            const bool toMe = isMeAddr(toCall);
+            if (wanted == m_call) {                        // it is ours
+                if (!myPub.isEmpty()) rawSend(req, KEYR_PREFIX + m_call + SEP + myPub);
+                emitEvent("key-served", {{"to", baseOf(req)}});
+            } else if (m_ks->hasKey(wanted.toStdString())) {   // we hold it: pass it on
+                QString pub;
+                for (const auto &k : m_ks->listKeys())
+                    if (QString::fromStdString(k.callsign) == wanted) pub = QString::fromStdString(k.publicHex);
+                if (!pub.isEmpty()) {
+                    const int delay = toMe ? 200 : 300 + (int)QRandomGenerator::global()->bounded(2200);
+                    QTimer::singleShot(delay, this, [this, req, wanted, pub]{
+                        rawSend(req, KEYR_PREFIX + wanted + SEP + pub); });
+                    emitEvent("key-served", {{"to", baseOf(req)}, {"key", wanted}});
+                }
+            } else if (toMe) {                             // asked as the relay: fetch it, then pass it on
+                QStringList &w = m_keyFor[wanted];
+                if (!w.contains(req)) w << req;
+                m_keyRequested.remove(wanted);
+                requestKey(wanted);
+                emitEvent("key-fetching", {{"key", wanted}, {"for", baseOf(req)}});
+            }
+            return;
+        }
         if (baseOf(toCall) != KEYS_ADDR) {                 // direct request → just our key
             if (!myPub.isEmpty()) {
                 rawSend(req, KEYR_PREFIX + m_call + SEP + myPub);
@@ -259,6 +580,9 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         if (!m_ks->hasKey(base)) {
             m_ks->addPublicKey(base, pub.toStdString(), false);   // auto-accept (seen)
             emitEvent("key-learned", {{"from", call}, {"fingerprint", fp}});
+            // Fetched for someone who asked us (as the relay): pass it on.
+            for (const QString &req : m_keyFor.take(call))
+                rawSend(req, KEYR_PREFIX + call + SEP + pub);
             relayNewKey(call, pub);   // middle-of-chain relay: share it around
         } else if (!m_ks->keyMatches(base, pub.toStdString())) {
             emitEvent("key-changed", {{"from", call}, {"newkey", pub}, {"fingerprint", fp}});
@@ -272,14 +596,30 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         const int i1 = rest.indexOf(SEP);
         const QString qid = i1 >= 0 ? rest.left(i1) : QString();
         const QString target = (i1 >= 0 ? rest.mid(i1 + 1) : QString()).toUpper();
+        // A call without SSID matches any SSID of it; the answer names the
+        // exact station heard (the most recent one).
         int ageS = -1;
-        if (target == m_addr) ageS = 0;
-        else if (m_heard.contains(target)) {
-            const int a = (int)std::lround((now() - m_heard.value(target)) / 1000.0);
-            if (a <= HEARD_WINDOW_S) ageS = a;
+        QString found = target;
+        if (target == m_addr || (!target.contains('-') && baseOf(m_addr) == target && m_ssid == 0)) {
+            ageS = 0; found = m_addr;
+        } else {
+            qint64 best = 0;
+            for (auto it = m_heard.cbegin(); it != m_heard.cend(); ++it) {
+                const bool match = it.key() == target || (!target.contains('-') && baseOf(it.key()) == target);
+                if (match && it.value() > best) { best = it.value(); found = it.key(); }
+            }
+            if (best > 0) {
+                const int a = (int)std::lround((now() - best) / 1000.0);
+                if (a <= HEARD_WINDOW_S) ageS = a;
+            }
         }
-        if (ageS >= 0 && !qid.isEmpty())
-            rawSend(fromStr, PFR_PREFIX + qid + SEP + target + SEP + QString::number(ageS));
+        // Several stations may answer the same query: a random pause and the
+        // normal pacing (listen before talk), so the answers don't collide.
+        if (ageS >= 0 && !qid.isEmpty()) {
+            const QString payload = PFR_PREFIX + qid + SEP + found + SEP + QString::number(ageS);
+            QTimer::singleShot(500 + (int)QRandomGenerator::global()->bounded(3500), this,
+                               [this, fromStr, payload]{ sendPaced(fromStr, payload, false); });
+        }
         return;
     }
     if (message.startsWith(PFR_PREFIX) && isMeAddr(toCall)) {
@@ -430,6 +770,16 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
             grid = p.value(0); text = p.value(1);
             neighbors = p.value(2).split(',', Qt::SkipEmptyParts);
         }
+        // Who this station hears: links N -> it (route learning), and the
+        // basis for passing room lines on to a station that misses someone.
+        HeardList &hl = m_beaconHeard[fromStr.toUpper()];
+        hl.ts = now();
+        if (!grid.isEmpty()) hl.grid = grid;
+        hl.calls.clear();
+        for (const QString &n : neighbors) {
+            hl.calls << n.trimmed().toUpper();
+            noteLink(n, fromStr);
+        }
         emitEvent("beacon", {{"from", fromStr}, {"grid", grid}, {"text", text},
                   {"neighbors", neighbors}, {"verification", verification}});
         return;
@@ -445,6 +795,9 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         const bool urgent = prio == "1";
         if (id.isEmpty()) return;
         const bool relayedCopy = fromStr != origin;
+        // Learn the chain before any duplicate check: a second copy through
+        // another relay is exactly what shows a second way.
+        learnFromMesh(origin, path.isEmpty() ? QStringList() : path.split(','), fromStr);
 
         if (m_pendingForwards.contains(id)) {
             if (relayedCopy) {
@@ -458,8 +811,30 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         noteMeshId(id);
 
         if (dest == m_addr) {                               // delivered to us
+            if (inner.startsWith(TRQ_PREFIX)) {            // traceroute: answer with the way it came
+                const QString tid = inner.mid(TRQ_PREFIX.size());
+                const QString rid = randId(m_addr + "-t");
+                noteMeshId(rid);
+                sendPaced(origin, buildMesh(rid, MESH_MAX_HOPS, "0", m_addr, origin, QString(),
+                                            TRP_PREFIX + tid + SEP + path), false);
+                emitEvent("trace-answered", {{"from", origin}, {"id", tid}, {"path", path}});
+                return;
+            }
+            if (inner.startsWith(TRP_PREFIX)) {
+                const QString rest = inner.mid(TRP_PREFIX.size());
+                const QString tid = rest.section(SEP, 0, 0), fwd = rest.section(SEP, 1);
+                learnForward(origin, fwd);
+                if (!m_traces.contains(tid)) return;       // timed out, or not ours
+                const Trace t = m_traces.take(tid);
+                emitEvent("trace-result", {{"id", tid}, {"target", origin}, {"forward", fwd},
+                          {"back", path}, {"ms", now() - t.sentAt}});
+                return;
+            }
             if (inner.startsWith(MESH_ACK_PREFIX)) {
-                emitEvent("mesh-ack", {{"id", inner.mid(MESH_ACK_PREFIX.size())}, {"from", origin}});
+                // "<id><SEP><path>": the path our message took to its destination.
+                const QString rest = inner.mid(MESH_ACK_PREFIX.size());
+                learnForward(origin, rest.section(SEP, 1));
+                emitEvent("mesh-ack", {{"id", rest.section(SEP, 0, 0)}, {"from", origin}});
                 return;
             }
             if (inner.startsWith(MAIL_PREFIX)) {            // mail over mesh
@@ -468,8 +843,9 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
                 if (!mid.isEmpty()) {
                     const QString ackId = randId(m_addr + "-a");
                     noteMeshId(ackId);
+                    // The ACK carries home the path this mail took (route learning).
                     sendPaced(origin, buildMesh(ackId, MESH_MAX_HOPS, prio, m_addr, origin, QString(),
-                                                MACK_PREFIX + mid), urgent);
+                                                MACK_PREFIX + mid + SEP + path), urgent);
                 }
                 if (!mid.isEmpty() && m_seenMailIds.contains(mid)) return;
                 if (!mid.isEmpty()) m_seenMailIds.insert(mid);
@@ -478,15 +854,18 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
                 return;
             }
             if (inner.startsWith(MACK_PREFIX)) {
-                emitEvent("mail-ack", {{"from", origin}, {"id", inner.mid(MACK_PREFIX.size())}});
+                const QString rest = inner.mid(MACK_PREFIX.size());
+                learnForward(origin, rest.section(SEP, 1));
+                emitEvent("mail-ack", {{"from", origin}, {"id", rest.section(SEP, 0, 0)}});
                 return;
             }
             emitEvent("mesh-msg", {{"origin", origin}, {"dest", dest}, {"text", inner},
                       {"path", path}, {"via", fromStr}, {"verification", verification}});
             const QString ackId = randId(m_addr + "-a");
             noteMeshId(ackId);
+            // The ACK carries home the path this message took (route learning).
             sendPaced(origin, buildMesh(ackId, MESH_MAX_HOPS, prio, m_addr, origin, QString(),
-                                        MESH_ACK_PREFIX + id), urgent);
+                                        MESH_ACK_PREFIX + id + SEP + path), urgent);
             return;
         }
 
@@ -500,6 +879,13 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
                 const double ageS = (now() - destHeard) / 1000.0;
                 const double bias = std::max(0.0, 1.0 - ageS / HEARD_WINDOW_S);
                 jitter -= bias * range * 0.8;
+            } else {
+                // No one of us has the destination in sight: farthest from the
+                // sender first (covers the most new ground), 800 ms apart.
+                int ranked = 0;
+                const int rank = relayRank(fromStr, &ranked);
+                if (rank >= 0)
+                    jitter = MESH_JITTER_MIN + rank * 800 + QRandomGenerator::global()->generateDouble() * 250;
             }
             if (isMeAddr(toCall)) jitter = MESH_JITTER_FLOOR;   // pinned relay → go first
             jitter = std::max((double)MESH_JITTER_FLOOR, jitter);
@@ -529,6 +915,155 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
 }
 
 // ---- mesh helpers ----------------------------------------------------------
+// ---- route learning (step 1: passive) --------------------------------------
+
+void MeshEngine::noteLink(const QString &from, const QString &to)
+{
+    const QString a = from.trimmed().toUpper(), b = to.trimmed().toUpper();
+    if (a.isEmpty() || b.isEmpty() || a == b) return;
+    LinkInfo &l = m_links[a + '>' + b];
+    l.last = now();
+    ++l.count;
+    if (l.fails) {                                     // seen working again
+        l.fails = 0;
+        emitEvent("link-ok", {{"from", a}, {"to", b}});
+    }
+    // The other way: a hop X -> B that lost DMs, and B is heard again through
+    // X. Usually B had gone off the air - it is back, give the hop another
+    // chance (two more lost DMs mark it down again).
+    auto rev = m_links.find(b + '>' + a);
+    if (rev != m_links.end() && rev->fails) {
+        rev->fails = 0;
+        emitEvent("link-ok", {{"from", b}, {"to", a}, {"why", "heard back"}});
+    }
+    if (m_links.size() > 2000) {                       // keep it bounded: drop stale ones
+        const qint64 cut = now() - LINK_TTL_MS;
+        for (auto it = m_links.begin(); it != m_links.end(); )
+            it = (it->last < cut) ? m_links.erase(it) : std::next(it);
+    }
+}
+
+void MeshEngine::noteLinkFail(const QString &from, const QString &to, const QString &why)
+{
+    const QString a = from.trimmed().toUpper(), b = to.trimmed().toUpper();
+    if (a.isEmpty() || b.isEmpty() || a == b) return;
+    auto it = m_links.find(a + '>' + b);
+    if (it == m_links.end()) return;                  // nothing learned over it: nothing to mark
+    ++it->fails;
+    emitEvent("link-failed", {{"from", a}, {"to", b}, {"fails", it->fails},
+              {"down", it->fails >= LINK_FAILS_DOWN}, {"why", why}});
+}
+
+// A mesh frame: origin, then each relay appended its address before sending,
+// and heardFrom is whoever we just heard. So the chain is
+// origin -> path[0] -> ... -> path[n-1] -> us (path[n-1] == heardFrom when
+// relayed). Every step is a link seen in that direction.
+void MeshEngine::learnFromMesh(const QString &origin, const QStringList &path, const QString &heardFrom)
+{
+    QStringList chain;
+    chain << origin.trimmed().toUpper();
+    for (const QString &h : path)
+        if (!h.trimmed().isEmpty()) chain << h.trimmed().toUpper();
+    const QString last = heardFrom.trimmed().toUpper();
+    if (chain.last() != last) chain << last;           // e.g. a digipeated copy
+    for (int i = 0; i + 1 < chain.size(); ++i)
+        noteLink(chain.at(i), chain.at(i + 1));
+}
+
+// An ACK told us the way our message reached dest: us -> relays... -> dest.
+// Every step is a link in that direction, confirmed by delivery.
+void MeshEngine::learnForward(const QString &dest, const QString &relays)
+{
+    QStringList chain{ myAddr().toUpper() };
+    for (const QString &r : relays.split(',', Qt::SkipEmptyParts))
+        chain << r.trimmed().toUpper();
+    chain << dest.trimmed().toUpper();
+    for (int i = 0; i + 1 < chain.size(); ++i)
+        noteLink(chain.at(i), chain.at(i + 1));
+}
+
+QStringList MeshEngine::routeTo(const QString &destIn, bool *ok, bool *confirmed) const
+{
+    const QString me = myAddr().toUpper(), dest = destIn.trimmed().toUpper();
+    if (ok) *ok = false;
+    if (confirmed) *confirmed = false;
+    if (dest.isEmpty() || dest == me) return {};
+    const qint64 cut = now() - LINK_TTL_MS;
+    // Edges: a link seen A>B costs 2 (confirmed); its reverse B>A, when B>A
+    // itself was never seen, costs 3 (assumed two-way).
+    struct E { QString to; int cost; bool conf; };
+    QHash<QString, QList<E>> out;
+    for (auto it = m_links.cbegin(); it != m_links.cend(); ++it) {
+        if (it->last < cut || it->fails >= LINK_FAILS_DOWN) continue;   // stale, or lost DMs lately
+        const int k = it.key().indexOf('>');
+        const QString a = it.key().left(k), b = it.key().mid(k + 1);
+        out[a].append({ b, 2, true });
+        const auto rev = m_links.constFind(b + '>' + a);
+        if (rev == m_links.cend() || rev->last < cut)
+            out[b].append({ a, 3, false });
+    }
+    // Dijkstra (small graph: a linear pick is fine).
+    QHash<QString, int> dist;
+    QHash<QString, QPair<QString, bool>> prev;        // node -> (previous node, link confirmed)
+    QSet<QString> done;
+    dist.insert(me, 0);
+    while (true) {
+        QString n; int best = INT_MAX;
+        for (auto it = dist.cbegin(); it != dist.cend(); ++it)
+            if (!done.contains(it.key()) && it.value() < best) { best = it.value(); n = it.key(); }
+        if (n.isEmpty() || n == dest) break;
+        done.insert(n);
+        for (const E &e : out.value(n)) {
+            const int d = best + e.cost;
+            if (!dist.contains(e.to) || d < dist.value(e.to)) {
+                dist.insert(e.to, d);
+                prev.insert(e.to, { n, e.conf });
+            }
+        }
+    }
+    if (!dist.contains(dest)) return {};
+    QStringList relays;
+    bool allConf = true;
+    for (QString n = dest; n != me; ) {
+        const auto pv = prev.value(n);
+        allConf = allConf && pv.second;
+        n = pv.first;
+        if (n != me) relays.prepend(n);
+    }
+    if (ok) *ok = true;
+    if (confirmed) *confirmed = allConf;
+    return relays;
+}
+
+QVariantMap MeshEngine::routesSnapshot() const
+{
+    const QString me = myAddr().toUpper();
+    const qint64 cut = now() - LINK_TTL_MS, t = now();
+    QVariantList links;
+    QSet<QString> stations;
+    for (auto it = m_links.cbegin(); it != m_links.cend(); ++it) {
+        if (it->last < cut) continue;
+        const int k = it.key().indexOf('>');
+        const QString a = it.key().left(k), b = it.key().mid(k + 1);
+        const bool twoWay = m_links.contains(b + '>' + a) && m_links.value(b + '>' + a).last >= cut;
+        links.append(QVariantMap{ {"from", a}, {"to", b}, {"ageS", (t - it->last) / 1000},
+                                  {"count", it->count}, {"twoWay", twoWay}, {"fails", it->fails},
+                                  {"down", it->fails >= LINK_FAILS_DOWN} });
+        stations << a << b;
+    }
+    stations.remove(me);
+    QVariantList routes;
+    QStringList sorted = stations.values();
+    std::sort(sorted.begin(), sorted.end());
+    for (const QString &s : sorted) {
+        bool ok = false, conf = false;
+        const QStringList via = routeTo(s, &ok, &conf);
+        routes.append(QVariantMap{ {"dest", s}, {"reachable", ok}, {"via", via},
+                                   {"hops", ok ? via.size() + 1 : 0}, {"confirmed", conf} });
+    }
+    return { {"me", me}, {"links", links}, {"routes", routes} };
+}
+
 QString MeshEngine::buildMesh(const QString &id, int ttl, const QString &prio,
                               const QString &origin, const QString &dest,
                               const QString &path, const QString &inner) const
@@ -582,14 +1117,47 @@ void MeshEngine::relayNewKey(const QString &call, const QString &pub)
     }
 }
 
+// Fetch a station's public key the way it can be reached: direct when we hear
+// it; else ask a relay that hears it (it answers from its store, or fetches
+// it and passes it on); else ask the whole net for that one key.
 void MeshEngine::requestKey(const QString &call)
 {
     const QString base = baseOf(call);
-    if (base == m_addr) return;
+    if (base == m_addr || base == m_call) return;
     if (now() - m_keyRequested.value(base, 0) < KEY_REQ_COOLDOWN_MS) return;   // throttle
     m_keyRequested.insert(base, now());
-    rawSend(call, KEYQ_PREFIX);                 // address the full heard callsign
-    emitEvent("key-requested", {{"to", base}});
+    // Heard directly (any SSID of it, recently): ask it.
+    QString heardAddr; qint64 heardAt = 0;
+    for (auto it = m_heard.cbegin(); it != m_heard.cend(); ++it)
+        if ((it.key() == call.toUpper() || baseOf(it.key()) == base) && it.value() > heardAt) {
+            heardAt = it.value(); heardAddr = it.key();
+        }
+    if (heardAt && now() - heardAt <= (qint64)HEARD_WINDOW_S * 1000) {
+        rawSend(heardAddr, KEYQ_PREFIX);
+        emitEvent("key-requested", {{"to", base}, {"via", QString()}});
+        return;
+    }
+    // Through a relay: a learned one-relay route, else a station whose beacon lists it.
+    QString relay;
+    bool ok = false;
+    const QStringList via = routeTo(call, &ok);
+    if (ok && via.size() == 1) relay = via.first();
+    if (relay.isEmpty()) {
+        qint64 best = 0;
+        for (auto it = m_beaconHeard.cbegin(); it != m_beaconHeard.cend(); ++it) {
+            bool lists = false;
+            for (const QString &c : it->calls) if (c == call.toUpper() || baseOf(c) == base) lists = true;
+            if (lists && m_heard.contains(it.key()) && it->ts > best) { best = it->ts; relay = it.key(); }
+        }
+    }
+    if (!relay.isEmpty()) {
+        rawSend(relay, KEYQ_PREFIX + base);
+        emitEvent("key-requested", {{"to", base}, {"via", relay}});
+        return;
+    }
+    // Nobody known: ask the net for that one key.
+    rawSend(KEYS_ADDR, KEYQ_PREFIX + base);
+    emitEvent("key-requested", {{"to", base}, {"via", QStringLiteral("(everyone)")}});
 }
 
 // ---- commands (GUI -> engine) ---------------------------------------------
@@ -599,12 +1167,84 @@ void MeshEngine::command(const QVariantMap &cmd)
 
     if (type == "tx") {
         const QString to = cmd.value("to").toString().isEmpty() ? "CQ" : cmd.value("to").toString();
-        const QString text = cmd.value("text").toString();
+        // A DM reached through a relay: the GUI says which one ("via"); empty = direct.
+        if (cmd.contains("via")) {
+            const QString via = cmd.value("via").toString().trimmed().toUpper();
+            if (via.isEmpty()) m_dmVia.remove(to.toUpper()); else m_dmVia.insert(to.toUpper(), via);
+        }
+        QString text = cmd.value("text").toString();
         if (text.isEmpty()) return;
-        rawSend(to, text);
+        text.remove(LINE_SEP);                 // reserved: separates lines sharing a frame
+        if (text.isEmpty()) return;
+        const QString qid = randId("q");
+        // Normal frequency, nothing waiting, nobody else on the air: it leaves now.
+        if (m_chan == Chan::Normal && m_outbox.isEmpty() && now() - m_lastHeardTs >= LBT_CLEAR_MS) {
+            sendChatNow(to, text, qid, 0);
+            return;
+        }
+        m_outbox.append(Queued{ qid, to, text, now(),
+                                (int)QRandomGenerator::global()->bounded(LBT_JITTER_MS + 1) });
         const QString kind = (to == "CQ" || m_joined.contains(to.toUpper())) ? "room" : "dm";
-        emitEvent("tx", {{"to", to}, {"channel", to}, {"kind", kind}, {"message", text}});
+        emitEvent("queued", {{"qid", qid}, {"to", to}, {"channel", to}, {"kind", kind},
+                             {"message", text}, {"waiting", m_outbox.size()},
+                             {"state", chanName()}});
+        if (!m_outTimer->isActive()) m_outTimer->start();
     }
+    else if (type == "cancel-queued") {      // the operator took a waiting line back
+        const QString qid = cmd.value("qid").toString();
+        for (int i = 0; i < m_outbox.size(); ++i)
+            if (m_outbox[i].qid == qid) {
+                const Queued q = m_outbox.takeAt(i);
+                emitEvent("unqueued", {{"qid", qid}, {"channel", q.to}, {"message", q.text},
+                                       {"waiting", m_outbox.size()}});
+                break;
+            }
+    }
+    else if (type == "qrt") {               // normal close: sign off on the air
+        sendQrt();
+    }
+    else if (type == "max-frame") {         // radio/TNC limit (mode: --max-frame)
+        m_maxFrame = qBound(80, cmd.value("bytes").toInt(), BUNDLE_MAX_INFO);
+        emitEvent("max-frame", {{"bytes", m_maxFrame}});
+    }
+    else if (type == "resend") {            // operator's SMA-n: send a line to the room again
+        const QString room   = cmd.value("room").toString().toUpper();
+        const QString origin = cmd.value("origin").toString().isEmpty()
+                               ? m_addr : cmd.value("origin").toString().toUpper();
+        const int from = cmd.value("from").toInt();
+        const int to   = qMax(from, cmd.value("to").toInt());
+        QStringList sent, missing;
+        for (int n = from; n <= to && n - from < 20; ++n) {
+            // The newest copy we hold of origin's #n in this room (today or yesterday).
+            QString best;
+            qint64 bestTs = -1;
+            const QString head = origin + '|' + room + '|';
+            const QString tail = '|' + QString::number(n);
+            for (auto it = m_held.cbegin(); it != m_held.cend(); ++it)
+                if (it.key().startsWith(head) && it.key().endsWith(tail) && it->ts > bestTs) {
+                    best = it.key();
+                    bestTs = it->ts;
+                }
+            if (best.isEmpty()) { missing << QString::number(n); continue; }
+            pacedAttempt(new PacedState{ room, QString(), false, now() + MAX_DEFER_MS,
+                                         m_held.value(best).info });
+            sent << QString::number(n);
+        }
+        emitEvent("resend-done", {{"room", room}, {"origin", origin},
+                                  {"sent", sent}, {"missing", missing}});
+    }
+#ifdef MESH25_DRILL
+    else if (type == "drill-drop") {        // stress scenario: induced chat loss, %
+        m_dropPct = qBound(0, cmd.value("percent").toInt(), 90);
+    }
+    else if (type == "drill-deaf") {        // route tests: play deaf to these stations
+        m_deafLoaded = true;
+        m_deaf.clear();
+        for (const QString &c : cmd.value("calls").toStringList())
+            if (!c.trimmed().isEmpty()) m_deaf << c.trimmed().toUpper();
+        emitEvent("drill-deaf", {{"calls", m_deaf}});
+    }
+#endif
     else if (type == "join") {
         const QString room = cmd.value("room").toString().toUpper();
         if (room.isEmpty()) return;
@@ -632,10 +1272,10 @@ void MeshEngine::command(const QVariantMap &cmd)
             sendPaced(relay.isEmpty() ? dest : relay,
                       buildMesh(mid, MESH_MAX_HOPS, "0", m_addr, dest, QString(), payload), false);
             emitEvent("mail-sent", {{"to", to}, {"id", id}, {"subject", subject},
-                      {"via", relay.isEmpty() ? "mesh" : relay}});
+                      {"body", body}, {"mesh", true}, {"via", relay.isEmpty() ? "mesh" : relay}});
         } else {
             rawSend(to, payload);
-            emitEvent("mail-sent", {{"to", to}, {"id", id}, {"subject", subject}});
+            emitEvent("mail-sent", {{"to", to}, {"id", id}, {"subject", subject}, {"body", body}});
         }
     }
     else if (type == "mesh") {
@@ -652,6 +1292,32 @@ void MeshEngine::command(const QVariantMap &cmd)
         if (!relay.isEmpty()) d.insert("via", relay);
         emitEvent("mesh-sent", d);
     }
+    else if (type == "range-ping") {         // one range test ping (the GUI paces them)
+        const QString run = cmd.value("run").toString();
+        const int n = cmd.value("n").toInt(), of = cmd.value("of").toInt();
+        if (run.isEmpty() || n < 1) { emitEvent("error", {{"error", "range-ping: need run and n"}}); return; }
+        const QString pos = cmd.value("pos").toString();
+        sendPaced(RANGE_ADDR, RT_PREFIX + QStringList{ run, QString::number(n), QString::number(of), pos }.join(SEP), false);
+        emitEvent("range-sent", {{"run", run}, {"n", n}, {"of", of}, {"pos", pos}});
+    }
+    else if (type == "trace") {              // traceroute: the way there and back
+        const QString target = cmd.value("target").toString().trimmed().toUpper();
+        if (target.isEmpty() || target == m_addr) { emitEvent("error", {{"error", "trace: need a target"}}); return; }
+        const QString id = randId(m_addr + "-");
+        noteMeshId(id);
+        m_traces.insert(id, Trace{ target, now() });
+        sendPaced(target, buildMesh(id, MESH_MAX_HOPS, "0", m_addr, target, QString(), TRQ_PREFIX + id), false);
+        emitEvent("trace-sent", {{"id", id}, {"target", target}});
+        const int tmo = cmd.value("timeoutMs").toInt() > 0 ? cmd.value("timeoutMs").toInt() : TRACE_TIMEOUT_MS;
+        QTimer::singleShot(tmo, this, [this, id]{
+            if (!m_traces.contains(id)) return;
+            const Trace t = m_traces.take(id);
+            emitEvent("trace-timeout", {{"id", id}, {"target", t.target}});
+        });
+    }
+    else if (type == "routes") {             // Routes view: learned links + routes
+        emitEvent("routes", routesSnapshot());
+    }
     else if (type == "pathfinder") {
         const QString target = cmd.value("target").toString().trimmed().toUpper();
         const QString qid = randId();
@@ -666,7 +1332,7 @@ void MeshEngine::command(const QVariantMap &cmd)
             emitEvent("error", {{"error", "relay: need via, target and text"}}); return;
         }
         rawSend(via, RLY_PREFIX + target + SEP + text);
-        emitEvent("relay-sent", {{"via", via}, {"target", target}});
+        emitEvent("relay-sent", {{"via", via}, {"target", target}, {"text", text}});
     }
     else if (type == "beacon") {
         const QString action = cmd.value("action").toString();
@@ -873,6 +1539,8 @@ void MeshEngine::sendBeacon()
     comment.replace(QRegularExpression("[\\x00-\\x08\\x0e-\\x1f]"), " ");
     QString grid = m_beaconGrid; grid.remove(QRegularExpression("[\\x00-\\x1f,]"));
     sendPaced(BEACON_ADDR, BCN_PREFIX + grid + SEP + comment + SEP + neigh.join(","), false);
+    m_lastBeaconTs = n;
+    m_lastBeaconNeigh = QSet<QString>(neigh.begin(), neigh.end());
     emitEvent("beacon-sent", {{"text", comment}, {"grid", grid}, {"neighbors", neigh}});
 }
 void MeshEngine::scheduleBeacon(int delayMs)
@@ -942,4 +1610,779 @@ void MeshEngine::scheduleParkAnnounce()
     }
     m_parkAnnounceTimer->stop();
     if (m_parkingEnabled) m_parkAnnounceTimer->start((int)PARK_ANNOUNCE_MS);
+}
+
+// ---- numbered chat, gap recovery, QRT ---------------------------------------
+//
+// Each station numbers its own messages per room (and per DM conversation):
+// CQ-1, CQ-2... The counter survives restarts and goes back to 1 at 00:00 UTC
+// by the sender's clock. A receiver starts at the first number it hears from
+// a station; a hole after that is requested, and anyone holding the original
+// frame (signature intact) may resend it.
+static int rnd(int lo, int hi) { return lo + (int)QRandomGenerator::global()->bounded(hi - lo + 1); }
+
+static QString seqFilePath(const QString &call)
+{
+    return QDir::homePath() + "/.local/share/liaisonos/mesh25/seq-" + call + ".txt";
+}
+
+bool MeshEngine::parseChat(const QString &msg, ChatHdr &h)
+{
+    if (!msg.startsWith(CHAT_PREFIX)) return false;
+    const QString body = msg.mid(CHAT_PREFIX.size());
+    int pos[4];
+    int from = 0;
+    for (int i = 0; i < 4; ++i) {
+        pos[i] = body.indexOf('|', from);
+        if (pos[i] < 0) return false;
+        from = pos[i] + 1;
+    }
+    bool ok = false;
+    h.origin = body.left(pos[0]).trimmed().toUpper();
+    h.room   = body.mid(pos[0] + 1, pos[1] - pos[0] - 1).trimmed().toUpper();
+    const QString when = body.mid(pos[1] + 1, pos[2] - pos[1] - 1);   // MMDD or MMDDhhmmss
+    h.day    = when.left(4);
+    h.seq    = body.mid(pos[2] + 1, pos[3] - pos[2] - 1).toInt(&ok);
+    h.text   = body.mid(pos[3] + 1);
+    h.sentMs = 0;
+    if (when.size() == 10) {
+        const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+        QDateTime t(QDate(nowUtc.date().year(), when.mid(0, 2).toInt(), when.mid(2, 2).toInt()),
+                    QTime(when.mid(4, 2).toInt(), when.mid(6, 2).toInt(), when.mid(8, 2).toInt()),
+                    QTimeZone::UTC);
+        if (t.isValid() && t > nowUtc.addDays(1)) t = t.addYears(-1);   // sent last Dec 31
+        if (t.isValid()) h.sentMs = t.toMSecsSinceEpoch();
+    }
+    return ok && h.seq > 0 && !h.origin.isEmpty() && !h.room.isEmpty()
+              && (when.size() == 4 || when.size() == 10);
+}
+
+QString MeshEngine::todayUtc() { return QDateTime::currentDateTimeUtc().toString("MMdd"); }
+
+int MeshEngine::nextSeq(const QString &room)
+{
+    const QString day = todayUtc();
+    if (day != m_seqDay) { m_seqDay = day; m_seq.clear(); }   // 00:00 UTC: back to 1
+    const int n = m_seq.value(room, 0) + 1;
+    m_seq.insert(room, n);
+    saveSeq();
+    return n;
+}
+
+void MeshEngine::loadSeq()
+{
+    m_seq.clear();
+    m_seqDay = todayUtc();
+    QFile f(seqFilePath(m_addr));
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+    const QString day = QString::fromUtf8(f.readLine()).trimmed();
+    if (day != m_seqDay) return;               // saved on an earlier UTC day: start at 1
+    while (!f.atEnd()) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        const int eq = line.lastIndexOf('=');
+        if (eq > 0) m_seq.insert(line.left(eq), line.mid(eq + 1).toInt());
+    }
+}
+
+void MeshEngine::saveSeq() const
+{
+    QDir().mkpath(QFileInfo(seqFilePath(m_addr)).absolutePath());
+    QFile f(seqFilePath(m_addr));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return;
+    f.write((m_seqDay + "\n").toUtf8());
+    for (auto it = m_seq.cbegin(); it != m_seq.cend(); ++it)
+        f.write(QString("%1=%2\n").arg(it.key()).arg(it.value()).toUtf8());
+}
+
+// ---- room relay for a hidden station ----------------------------------------
+
+bool MeshEngine::needsRoomRelay(const QString &originIn) const
+{
+    const QString me = myAddr().toUpper(), origin = originIn.toUpper();
+    const qint64 cut = now() - (qint64)HEARD_WINDOW_S * 1000;
+    for (auto it = m_beaconHeard.cbegin(); it != m_beaconHeard.cend(); ++it) {
+        if (it.key() == origin || it.key() == me || it->ts < cut) continue;
+        // it.key() hears us (we are in its beacon) but not the author.
+        if (it->calls.contains(me) && !it->calls.contains(origin)) return true;
+    }
+    return false;
+}
+
+int MeshEngine::relayRank(const QString &originIn, int *ranked) const
+{
+    if (ranked) *ranked = 0;
+    const QString me = myAddr().toUpper(), origin = originIn.toUpper();
+    double oLat, oLon, mLat, mLon;
+    const QString oGrid = m_beaconHeard.value(origin).grid;
+    const bool haveO = Geo::gridToLatLon(oGrid, oLat, oLon);
+    const bool haveMe = Geo::gridToLatLon(m_beaconGrid, mLat, mLon);
+    const qint64 cut = now() - (qint64)HEARD_WINDOW_S * 1000;
+    QList<QPair<double, QString>> others;             // stations that also hear origin, by distance
+    if (haveO)
+        for (auto it = m_beaconHeard.cbegin(); it != m_beaconHeard.cend(); ++it) {
+            if (it.key() == me || it.key() == origin || it->ts < cut || !it->calls.contains(origin)) continue;
+            double la, lo;
+            if (Geo::gridToLatLon(it->grid, la, lo)) others.append({ Geo::distanceKm(oLat, oLon, la, lo), it.key() });
+        }
+    if (ranked) *ranked = others.size();
+    if (!haveO || !haveMe) return -1;
+    const double myD = Geo::distanceKm(oLat, oLon, mLat, mLon);
+    int rank = 0;
+    for (const auto &o : others)                      // ahead of us: farther, or as far with a lower call
+        if (o.first > myD + 0.05 || (std::abs(o.first - myD) <= 0.05 && o.second < me)) ++rank;
+    return rank;
+}
+
+void MeshEngine::planRoomRelay(const QString &mkey, const QString &room, const QByteArray &info,
+                               const QString &origin)
+{
+    if (m_roomRelayAt.contains(mkey)) return;
+    // Lines sharing this frame are passed on with it: plan the frame once.
+    for (auto it = m_roomRelayAt.cbegin(); it != m_roomRelayAt.cend(); ++it)
+        if (m_held.contains(it.key()) && m_held.value(it.key()).info == info) return;
+    const qint64 at = now();
+    m_roomRelayAt.insert(mkey, at);
+    // Farthest from the author first, 2 s apart; unranked stations after them.
+    int ranked = 0;
+    const int rank = relayRank(origin, &ranked);
+    const int jitter = rank >= 0 ? 1500 + rank * 2000 + (int)QRandomGenerator::global()->bounded(600)
+                                 : 1500 + ranked * 2000 + (int)QRandomGenerator::global()->bounded(3500);
+    emitEvent("room-relay-plan", {{"line", mkey}, {"rank", rank}, {"ranked", ranked}, {"delayMs", jitter},
+                                  {"myGrid", m_beaconGrid}, {"originGrid", m_beaconHeard.value(origin.toUpper()).grid}});
+    QTimer::singleShot(jitter, this, [this, mkey, room, info, origin]{
+        const bool standDown = m_roomRelayAt.value(mkey, 0) < 0;
+        m_roomRelayAt.remove(mkey);
+        if (standDown) {                                // someone passed it on first
+            emitEvent("room-relay-cancelled", {{"line", mkey}});
+            return;
+        }
+        // Still stands down if a copy is heard while it waits for a clear channel.
+        PacedState *st = new PacedState{ room, QString(), false, now() + MAX_DEFER_MS, info };
+        st->heardKey = mkey;
+        st->askedAt = now();
+        st->relayOrigin = origin;
+        pacedAttempt(st);
+    });
+}
+
+// ---- DM delivery: ACK + resend ---------------------------------------------
+
+void MeshEngine::armDmTimer(const QString &key)
+{
+    if (!m_dmPend.contains(key)) return;
+    DmPend &p = m_dmPend[key];
+    if (!p.timer) {
+        p.timer = new QTimer(this);
+        p.timer->setSingleShot(true);
+        connect(p.timer, &QTimer::timeout, this, [this, key]{ dmTimeout(key); });
+    }
+    // Longer through a relay; stretched when the channel is busy.
+    const int base = DM_ACK_WAIT_MS + (p.via.isEmpty() ? 0 : DM_ACK_RELAY_EXTRA_MS);
+    const double load = 1.0 + std::min(2.0, channelLoad() / 20.0);
+    p.timer->start((int)(base * load));
+}
+
+void MeshEngine::armHopTimer(const QString &key)
+{
+    if (!m_dmPend.contains(key)) return;
+    DmPend &p = m_dmPend[key];
+    p.hopSeen = false;
+    if (!p.hopTimer) {
+        p.hopTimer = new QTimer(this);
+        p.hopTimer->setSingleShot(true);
+        connect(p.hopTimer, &QTimer::timeout, this, [this, key]{
+            // The relay never passed it on: the first hop failed - resend now
+            // rather than wait for the end-to-end ACK time.
+            if (!m_dmPend.contains(key) || m_dmPend[key].hopSeen) return;
+            emitEvent("dm-hop-missed", {{"channel", m_dmPend[key].room}, {"seq", m_dmPend[key].seq},
+                                        {"via", m_dmPend[key].via}});
+            dmTimeout(key);
+        });
+    }
+    const double load = 1.0 + std::min(2.0, channelLoad() / 20.0);
+    p.hopTimer->start((int)(DM_HOP_WAIT_MS * load));
+}
+
+void MeshEngine::dmTimeout(const QString &key)
+{
+    if (!m_dmPend.contains(key)) return;
+    DmPend &p = m_dmPend[key];
+    const QString mkey = m_addr + '|' + p.room + '|' + p.day + '|' + QString::number(p.seq);
+    if (p.tries >= DM_MAX_RETRIES || !m_held.contains(mkey)) {
+        DmPend d = m_dmPend.take(key);
+        if (d.timer) d.timer->deleteLater();
+        if (d.hopTimer) { d.hopTimer->stop(); d.hopTimer->deleteLater(); }
+        // Route health: blame the hop that failed. Direct: us -> them. Through
+        // a relay heard passing it on: relay -> them; else us -> relay.
+        if (d.via.isEmpty())  noteLinkFail(myAddr(), d.room, "DM not delivered");
+        else if (d.hopSeen)   noteLinkFail(d.via, d.room, "DM not delivered past the relay");
+        else                  noteLinkFail(myAddr(), d.via, "DM not delivered to the relay");
+        emitEvent("dm-failed", {{"channel", d.room}, {"day", d.day}, {"seq", d.seq},
+                  {"tries", d.tries + 1}, {"via", d.via}, {"hopSeen", d.hopSeen}});
+        return;
+    }
+    const QByteArray info = m_held.value(mkey).info;
+    // Lines that shared this frame are resent with it: one frame, not one per line.
+    QStringList together;
+    for (auto it = m_dmPend.begin(); it != m_dmPend.end(); ++it) {
+        const QString k2 = m_addr + '|' + it->room + '|' + it->day + '|' + QString::number(it->seq);
+        if (it.key() == key || (m_held.contains(k2) && m_held.value(k2).info == info)) together << it.key();
+    }
+    pacedAttempt(new PacedState{ p.via.isEmpty() ? p.room : p.via, QString(), false,
+                                 now() + MAX_DEFER_MS, info });
+    for (const QString &k : together) {
+        DmPend &q = m_dmPend[k];
+        ++q.tries;
+        emitEvent("dm-retry", {{"channel", q.room}, {"day", q.day}, {"seq", q.seq},
+                  {"try", q.tries}, {"of", DM_MAX_RETRIES}});
+        armDmTimer(k);
+        if (!q.via.isEmpty()) armHopTimer(k);
+    }
+}
+
+// room = the address the line was sent to (as the sender keyed it, SSID or not)
+void MeshEngine::owe(const QString &origin, const QString &room, const QString &day, const QString &via, int seq)
+{
+    QList<int> &l = m_ackOwed[origin.toUpper() + '|' + room.toUpper() + '|' + day + '|' + via.toUpper()];
+    if (!l.contains(seq)) l << seq;
+    if (!m_ackTimer) {
+        m_ackTimer = new QTimer(this);
+        m_ackTimer->setSingleShot(true);
+        connect(m_ackTimer, &QTimer::timeout, this, &MeshEngine::flushAcks);
+    }
+    if (!m_ackTimer->isActive()) m_ackTimer->start(400);   // the rest of the frame first
+}
+
+void MeshEngine::flushAcks()
+{
+    const auto owed = m_ackOwed;
+    m_ackOwed.clear();
+    for (auto it = owed.cbegin(); it != owed.cend(); ++it) {
+        const QStringList k = it.key().split('|');
+        const QString origin = k.value(0), room = k.value(1), day = k.value(2), via = k.value(3);
+        QStringList nums;
+        for (int n : it.value()) nums << QString::number(n);
+        sendPaced(via.isEmpty() ? origin : via,
+                  DACK_PREFIX + origin + SEP + room + SEP + day + SEP + nums.join(','), false);
+        emitEvent("dm-ack-sent", {{"to", origin}, {"via", via}, {"seqs", nums}});
+    }
+}
+
+void MeshEngine::holdFrame(const QString &mkey, const QByteArray &info)
+{
+    const qint64 n = now();
+    m_held.insert(mkey, Held{ info, n });
+    m_lastOnAir.insert(mkey, n);
+    if (m_held.size() > 300) {
+        for (auto it = m_held.begin(); it != m_held.end(); ) {
+            if (n - it->ts > HELD_KEEP_MS) { m_lastOnAir.remove(it.key()); it = m_held.erase(it); }
+            else ++it;
+        }
+    }
+}
+
+void MeshEngine::handleChat(const QString &fromStr, const QString &toCall, const ChatHdr &h,
+                            const QByteArray &info, const QString &verification)
+{
+    const QString skey = h.origin + '|' + h.room + '|' + h.day;
+    const QString mkey = skey + '|' + QString::number(h.seq);
+    m_lastOnAir.insert(mkey, now());           // a resend we planned can stand down
+    if (fromStr != h.origin && m_roomRelayAt.contains(mkey))
+        m_roomRelayAt[mkey] = -1;              // a room relay we planned stands down
+    if (fromStr != h.origin) noteLink(h.origin, fromStr);   // passed on: the relay heard the author
+    if (h.origin == m_addr) {                  // our own line, resent by someone
+        // Implicit hop ACK: our DM line heard passed on by its relay - the
+        // first hop worked (the end-to-end ACK still has to come back).
+        const QString pk = h.room + '|' + h.day + '|' + QString::number(h.seq);
+        if (m_dmPend.contains(pk)) {
+            DmPend &d = m_dmPend[pk];
+            if (!d.via.isEmpty() && fromStr.toUpper() == d.via.toUpper() && !d.hopSeen) {
+                d.hopSeen = true;
+                if (d.hopTimer) d.hopTimer->stop();
+                emitEvent("dm-hop", {{"channel", d.room}, {"day", d.day}, {"seq", d.seq}, {"via", fromStr}});
+            }
+        }
+        return;
+    }
+
+    const bool dm = isMeAddr(h.room);
+    if (!dm && !m_joined.contains(h.room)) return;
+    // A DM line to us: ACK it - a copy we already have too (our first ACK may
+    // have been lost). Back the way it came: through the relay if relayed.
+    if (dm) owe(h.origin, h.room, h.day, fromStr != h.origin ? fromStr : QString(), h.seq);
+
+    // A copy relayed by someone else: if we had planned to pass it on, the
+    // m_lastOnAir stamp above makes our planned copy stand down.
+    if (!dm && fromStr == h.origin && !m_streams.value(skey).got.contains(h.seq)
+        && needsRoomRelay(h.origin))
+        planRoomRelay(mkey, h.room, info, h.origin);
+
+    Stream &s = m_streams[skey];
+    bool late = false;
+    if (s.baseline == 0) {                     // first number heard from this station
+        s.origin  = h.origin;
+        s.room    = h.room;
+        s.day     = h.day;
+        s.kind    = dm ? "dm" : "room";
+        s.channel = dm ? baseOf(h.origin) : h.room;
+        s.baseline = s.highest = h.seq;
+    } else if (s.got.contains(h.seq)) {
+        return;                                // duplicate: we already have it
+    } else if (h.seq < s.baseline) {
+        late = true;                           // from before we listened: an SMA resend
+        s.baseline = h.seq;
+    } else if (h.seq > s.highest) {
+        const int prev = s.highest;
+        s.highest = h.seq;
+        for (int k = prev + 1; k < h.seq; ++k)
+            if (!s.got.contains(k)) noteMissing(skey, k, h.seq, false);
+    } else {
+        late = true;                           // fills a hole
+    }
+    Stream &st = m_streams[skey];
+    st.got.insert(h.seq);
+    st.missing.remove(h.seq);
+    st.since.remove(h.seq);
+    if (st.missing.isEmpty() && st.timer) st.timer->stop();
+    holdFrame(mkey, info);
+
+    const QString via = (baseOf(fromStr) == baseOf(h.origin) && ssidOf(fromStr) == ssidOf(h.origin))
+                        ? QString() : fromStr;
+    emitEvent("rx", {{"from", h.origin}, {"to", toCall}, {"channel", st.channel},
+              {"kind", st.kind}, {"message", h.text}, {"verification", verification},
+              {"seq", h.seq}, {"day", h.day}, {"late", late}, {"via", via},
+              {"sent", h.sentMs}});
+}
+
+void MeshEngine::noteMissing(const QString &skey, int seq, int beforeSeq, bool urgent)
+{
+    auto it = m_streams.find(skey);
+    if (it == m_streams.end() || it->got.contains(seq) || it->missing.contains(seq)) return;
+    it->missing.insert(seq, 0);
+    it->since.insert(seq, now());
+    m_holes.append(now());
+    emitEvent("chat-gap", {{"from", it->origin}, {"channel", it->channel}, {"kind", it->kind},
+              {"seq", seq}, {"day", it->day}, {"before", beforeSeq}});
+    it = m_streams.find(skey);
+    const int wait = urgent ? rnd(REQ_URGENT_MIN, REQ_URGENT_MAX)
+                            : scaled(rnd(REQ_DELAY_MIN, REQ_DELAY_MAX));
+    if (!it->timer || !it->timer->isActive() || (urgent && it->timer->remainingTime() > wait))
+        armRequest(skey, wait);
+}
+
+void MeshEngine::armRequest(const QString &skey, int delayMs)
+{
+    auto it = m_streams.find(skey);
+    if (it == m_streams.end()) return;
+    if (!it->timer) {
+        it->timer = new QTimer(this);
+        it->timer->setSingleShot(true);
+        connect(it->timer, &QTimer::timeout, this, [this, skey]{ sendRequest(skey); });
+    }
+    it->timer->start(delayMs);
+}
+
+// Numbers of one stream to ask for now; those asked too often or waiting too
+// long are given up here.
+QList<int> MeshEngine::dueSeqs(const QString &skey)
+{
+    auto it = m_streams.find(skey);
+    if (it == m_streams.end()) return {};
+    QList<int> ask, lost;
+    for (auto m = it->missing.cbegin(); m != it->missing.cend(); ++m)
+        (m.value() >= REQ_MAX_TRIES || now() - it->since.value(m.key(), now()) > REQ_GIVE_UP_MS
+             ? lost : ask) << m.key();
+    std::sort(ask.begin(), ask.end());
+    std::sort(lost.begin(), lost.end());
+    const QString origin = it->origin, day = it->day, channel = it->channel, kind = it->kind;
+    for (int q : lost) {
+        it->missing.remove(q);
+        it->since.remove(q);
+        emitEvent("chat-lost", {{"from", origin}, {"channel", channel}, {"kind", kind},
+                  {"seq", q}, {"day", day}});
+        it = m_streams.find(skey);
+    }
+    return ask.mid(0, 20);
+}
+
+void MeshEngine::sendRequest(const QString &skey)
+{
+    auto it = m_streams.find(skey);
+    if (it == m_streams.end()) return;
+    const QList<int> first = dueSeqs(skey);
+    if (first.isEmpty()) return;
+    it = m_streams.find(skey);
+    const bool dm = (it->kind == "dm");
+    const QString dest = dm ? it->origin : it->room;
+
+    auto entry = [](const Stream &st, const QList<int> &seqs) {
+        QStringList n;
+        for (int q : seqs) n << QString::number(q);
+        return st.origin + '|' + st.room + '|' + st.day + '|' + n.join(',');
+    };
+    QStringList entries { entry(*it, first) };
+    QList<QPair<QString, QList<int>>> reqs { { skey, first } };
+
+    // One request for everything this station is missing in the rooms: every
+    // other author and room goes in the same frame (a DM asks its author alone).
+    if (!dm) {
+        const QStringList keys = m_streams.keys();
+        for (const QString &k : keys) {
+            if (k == skey || reqs.size() >= REQ_MAX_ENTRIES) continue;
+            auto o = m_streams.find(k);
+            if (o == m_streams.end() || o->kind != "room" || o->missing.isEmpty()) continue;
+            const QList<int> seqs = dueSeqs(k);
+            if (seqs.isEmpty()) continue;
+            o = m_streams.find(k);
+            const QString e = entry(*o, seqs);
+            if (entries.join(';').size() + 1 + e.size() > REQ_MAX_CHARS) break;
+            entries << e;
+            reqs.append({ k, seqs });
+        }
+    }
+    // It only counts as a try once it is actually transmitted (see pacedAttempt).
+    auto *ps = new PacedState{ dest, RREQ_PREFIX + entries.join(';'), false,
+                               now() + RECOVERY_DEFER_MS, QByteArray(), QString(), 0, true };
+    ps->reqs = reqs;
+    pacedAttempt(ps);
+    for (const auto &r : reqs) armRequest(r.first, scaled(rnd(REQ_RETRY_MIN, REQ_RETRY_MAX)));
+}
+
+void MeshEngine::handleRequest(const QString &fromStr, const QString &toCall, const QString &body)
+{
+    Q_UNUSED(fromStr);
+    if (!isMeAddr(toCall) && !m_joined.contains(baseOf(toCall))) return;
+    const QStringList entries = body.split(';', Qt::SkipEmptyParts);
+    for (int i = 0; i < entries.size() && i < REQ_MAX_ENTRIES; ++i)
+        handleRequestEntry(toCall, entries[i]);
+}
+
+void MeshEngine::handleRequestEntry(const QString &toCall, const QString &body)
+{
+    Q_UNUSED(toCall);
+    const QStringList p = body.split('|');
+    if (p.size() < 4) return;
+    const QString origin = p[0].trimmed().toUpper(), room = p[1].trimmed().toUpper(), day = p[2];
+    const QString skey = origin + '|' + room + '|' + day;
+    QList<int> seqs;
+    for (const QString &n : p[3].split(',', Qt::SkipEmptyParts)) {
+        const int v = n.toInt();
+        if (v > 0 && seqs.size() < 20) seqs << v;
+    }
+
+    // Another station already asked for what we are missing too: wait for
+    // the answer instead of asking again. Only our OWN asks count toward
+    // giving up, so a net full of requests can't give up a line for us.
+    auto it = m_streams.find(skey);
+    if (it != m_streams.end()) {
+        bool shared = false;
+        for (int v : seqs) if (it->missing.contains(v)) shared = true;
+        if (shared) armRequest(skey, scaled(rnd(REQ_RETRY_MIN, REQ_RETRY_MAX)));
+    }
+
+    // Answer from what we hold. The author goes first; others wait, and stay
+    // quiet if the message is heard on the air meanwhile.
+    const qint64 asked = now();
+    const bool author = (origin == m_addr);
+    for (int v : seqs) {
+        const QString mkey = skey + '|' + QString::number(v);
+        if (!m_held.contains(mkey) || m_answering.contains(mkey)) continue;
+        m_answering.insert(mkey);
+        const int wait = scaled(author ? rnd(ANSWER_AUTHOR_MIN, ANSWER_AUTHOR_MAX)
+                                       : rnd(ANSWER_OTHER_MIN, ANSWER_OTHER_MAX));
+        QTimer::singleShot(wait, this, [this, mkey, room, asked]() {
+            m_answering.remove(mkey);
+            const auto h = m_held.constFind(mkey);
+            if (h == m_held.cend() || !m_tnc) return;
+            // Into the quiet-channel queue; dropped there if heard meanwhile.
+            pacedAttempt(new PacedState{ room, QString(), false, now() + RECOVERY_DEFER_MS,
+                                         h->info, mkey, asked, true });
+        });
+    }
+}
+
+void MeshEngine::sendQrt()
+{
+    if (!m_tnc || !m_tnc->isConnected()) { emitEvent("qrt-done", {{"sent", false}}); return; }
+    // Nothing said this session and nobody heard lately: there is no last
+    // line anyone could be missing and no one to tell - stay off the air.
+    // (Said something: a silent listener may need the QRT to ask for a lost
+    // last line, so it goes out even if we heard no one.)
+    bool anyone = false;
+    const qint64 cut = now() - (qint64)HEARD_WINDOW_S * 1000;
+    for (auto it = m_heard.cbegin(); it != m_heard.cend() && !anyone; ++it)
+        anyone = it.value() >= cut;
+    if (!anyone && !m_sentChat) {
+        emitEvent("qrt-done", {{"sent", false}, {"why", "nothing sent, no station heard in 30 min"}});
+        return;
+    }
+    // Lines still waiting for a clear moment go now: the operator pressed
+    // Send, and the QRT must announce the true last number of each room.
+    while (!m_outbox.isEmpty()) {
+        const Queued q = m_outbox.takeFirst();
+        sendChatNow(q.to, q.text, q.qid, q.at);
+    }
+    if (m_outTimer) m_outTimer->stop();
+    QStringList items;
+    for (auto it = m_seq.cbegin(); it != m_seq.cend(); ++it)
+        items << QString("%1:%2:%3").arg(it.key(), m_seqDay).arg(it.value());
+    const QString payload = QRT_PREFIX + items.join(',');
+    rawSend(QRT_ADDR, payload);
+    emitEvent("qrt-sent", {{"copy", 1}});
+    QTimer::singleShot(QRT_REPEAT_MS, this, [this, payload]() {
+        const bool up = m_tnc && m_tnc->isConnected();
+        if (up) rawSend(QRT_ADDR, payload);
+        emitEvent("qrt-done", {{"sent", up}});
+    });
+}
+
+void MeshEngine::handleQrt(const QString &fromStr, const QString &body)
+{
+    const QString who = fromStr.toUpper();
+    // Its last number per room: a final line we never got is asked for now,
+    // while the station is still on the air.
+    for (const QString &item : body.split(',', Qt::SkipEmptyParts)) {
+        const QStringList f = item.split(':');
+        if (f.size() != 3) continue;
+        const QString skey = who + '|' + f[0].trimmed().toUpper() + '|' + f[1];
+        const int last = f[2].toInt();
+        auto it = m_streams.find(skey);
+        if (it == m_streams.end() || last <= it->highest) continue;
+        const int prev = it->highest;
+        it->highest = last;
+        for (int k = prev + 1; k <= last; ++k) noteMissing(skey, k, 0, true);
+    }
+    if (now() - m_qrtSeen.value(who, 0) < 60 * 1000) return;   // the repeat copy
+    m_qrtSeen.insert(who, now());
+    QStringList channels;
+    for (auto it = m_streams.cbegin(); it != m_streams.cend(); ++it)
+        if (it->origin == who && !channels.contains(it->channel)) channels << it->channel;
+    emitEvent("qrt", {{"from", who}, {"channels", channels}});
+}
+
+int MeshEngine::channelLoad()
+{
+    const qint64 cut = now() - 60 * 1000;
+    while (!m_rxTimes.isEmpty() && m_rxTimes.first() < cut) m_rxTimes.removeFirst();
+    return m_rxTimes.size();
+}
+
+int MeshEngine::scaled(int ms)
+{
+    const double over = channelLoad() - BUSY_FRAMES_PER_MIN;
+    const double k = qBound(1.0, 1.0 + over / 15.0, BUSY_MAX_SCALE);
+    return (int)(ms * k);
+}
+
+// ---- pacing: slow down by design on a busy frequency -------------------------
+
+int MeshEngine::airMs(int infoBytes)
+{
+    return TXDELAY_EST_MS + (infoBytes + AX25_OVERHEAD) * 8 * 1000 / 1200;
+}
+
+void MeshEngine::noteAir(int infoBytes, bool own, bool chat)
+{
+    const int ms = airMs(infoBytes);
+    m_air.append(AirRec{ now(), ms, own, chat });
+    if (own) m_ownAirEnd = now() + ms;
+    occupancy();                                        // trims the window
+}
+
+double MeshEngine::occupancy()
+{
+    const qint64 cut = now() - AIR_WINDOW_MS;
+    while (!m_air.isEmpty() && m_air.first().ts < cut) m_air.removeFirst();
+    qint64 ms = 0;
+    for (const AirRec &a : m_air) ms += a.ms;
+    return qMin(1.0, ms / (double)AIR_WINDOW_MS);
+}
+
+int MeshEngine::holesPerMin()
+{
+    const qint64 cut = now() - 60 * 1000;
+    while (!m_holes.isEmpty() && m_holes.first() < cut) m_holes.removeFirst();
+    return m_holes.size();
+}
+
+int MeshEngine::activeStations() const
+{
+    int n = 0;
+    const qint64 cut = QDateTime::currentMSecsSinceEpoch() - 2 * 60 * 1000;
+    for (auto it = m_heard.cbegin(); it != m_heard.cend(); ++it)
+        if (it.value() >= cut && it.key() != m_addr) ++n;   // VA2OPS-2 counts for VA2OPS-1
+    return n;
+}
+
+int MeshEngine::ownChatAirMs()
+{
+    occupancy();
+    int ms = 0;
+    for (const AirRec &a : m_air) if (a.own && a.chat) ms += a.ms;
+    return ms;
+}
+
+// Our share of the air right now: what we've earned by pacing (slower/faster),
+// never more than a fair split with everyone else who is on the frequency.
+int MeshEngine::budgetMs()
+{
+    if (m_chan == Chan::Normal) return ALLOW_MAX;
+    const int fair = (int)(TARGET_UTIL * AIR_WINDOW_MS / (activeStations() + 1));
+    // Never below half a fair share: a station that hears more (and so judges
+    // the frequency busier) must not be squeezed out by those that hear less.
+    return qMax(qMax(ALLOW_MIN, fair / 2), qMin(m_allowMs, fair));
+}
+
+QString MeshEngine::chanName() const
+{
+    return m_chan == Chan::Normal ? "normal" : m_chan == Chan::Busy ? "busy" : "congested";
+}
+
+void MeshEngine::evaluateChannel()
+{
+    const double occ = occupancy();
+    const int holes = holesPerMin();
+    const Chan before = m_chan;
+
+    // State, with a margin so it doesn't flip back and forth.
+    // Lines lost on a quiet frequency are radio losses, not congestion -
+    // slowing down would not help them (recovery does). They only count as
+    // congestion when the frequency is also busy.
+    const bool congested = occ >= OCC_CONG_IN || (holes >= HOLES_CONG_IN && occ >= OCC_BUSY_IN);
+    switch (m_chan) {
+    case Chan::Normal:
+        if (congested)               m_chan = Chan::Congested;
+        else if (occ >= OCC_BUSY_IN) m_chan = Chan::Busy;
+        break;
+    case Chan::Busy:
+        if (congested)                                      m_chan = Chan::Congested;
+        else if (occ < OCC_BUSY_OUT && holes <= HOLES_CONG_OUT) m_chan = Chan::Normal;
+        break;
+    case Chan::Congested:
+        if (holes <= HOLES_CONG_OUT && occ < OCC_CONG_OUT)
+            m_chan = occ < OCC_BUSY_OUT ? Chan::Normal : Chan::Busy;
+        break;
+    }
+
+    // Slower fast, faster gently.
+    if (m_chan == Chan::Congested) {
+        if (now() - m_lastCut >= AIR_WINDOW_MS) {     // at most once per window
+            m_allowMs = qMax(ALLOW_MIN, m_allowMs / 2);
+            m_lastCut = now();
+        }
+    }
+    else if (m_chan == Chan::Busy)   m_allowMs = qMin(ALLOW_MAX, m_allowMs + (holes == 0 ? ALLOW_STEP / 2 : 0));
+    else                             m_allowMs = qMin(ALLOW_MAX, m_allowMs + ALLOW_STEP);
+
+    if (m_chan != before || m_chan != Chan::Normal || !m_outbox.isEmpty()) emitChannel();
+    if (!m_outbox.isEmpty() && !m_outTimer->isActive()) m_outTimer->start();
+}
+
+void MeshEngine::emitChannel()
+{
+    emitEvent("channel", {{"state", chanName()}, {"occupancy", (int)std::lround(occupancy() * 100)},
+                          {"holes", holesPerMin()}, {"active", activeStations()},
+                          {"allowance", budgetMs()}, {"waiting", m_outbox.size()}});
+}
+
+void MeshEngine::sendChatNow(const QString &to, const QString &text, const QString &qid, qint64 queuedAt)
+{
+    sendChatLines({ Queued{ qid, to, text, queuedAt } });
+}
+
+void MeshEngine::sendChatLines(const QList<Queued> &lines)
+{
+    if (lines.isEmpty()) return;
+    m_sentChat = true;
+    const QString to = lines.first().to;
+    const QString room = to.toUpper();
+    const QString when = QDateTime::currentDateTimeUtc().toString("HHmmss");
+    QStringList chunks;
+    QList<int> seqs;
+    for (const Queued &q : lines) {
+        const int seq = nextSeq(room);
+        seqs << seq;
+        chunks << CHAT_PREFIX + m_addr + '|' + room + '|' + m_seqDay + when + '|'
+                  + QString::number(seq) + '|' + q.text;
+    }
+    const QString kind = (to == "CQ" || m_joined.contains(to.toUpper())) ? "room" : "dm";
+    const QString via = kind == "dm" ? m_dmVia.value(room) : QString();
+    rawSend(via.isEmpty() ? to : via, chunks.join(LINE_SEP));   // through the relay, if any
+    for (int i = 0; i < lines.size(); ++i) {
+        emitEvent("tx", {{"to", to}, {"channel", to}, {"kind", kind}, {"message", lines[i].text},
+                         {"seq", seqs[i]}, {"day", m_seqDay}, {"qid", lines[i].qid},
+                         {"waited", lines[i].at > 0 ? (qlonglong)(now() - lines[i].at) : 0LL},
+                         {"waiting", m_outbox.size()}, {"bundle", (int)lines.size()},
+                         {"via", via}, {"ack", kind == "dm"}});
+        if (kind == "dm") {                     // wait for the receiver's ACK
+            const QString key = room + '|' + m_seqDay + '|' + QString::number(seqs[i]);
+            DmPend &p = m_dmPend[key];
+            p.room = room; p.day = m_seqDay; p.via = via; p.seq = seqs[i]; p.tries = 0;
+            armDmTimer(key);
+            if (!via.isEmpty()) armHopTimer(key);
+        }
+    }
+}
+
+// Held lines leave one at a time: when the frequency has been clear for a
+// moment, within our share of the air, and with a random pause so stations
+// that were all waiting don't jump in at the same instant.
+void MeshEngine::pumpOutbox()
+{
+    if (m_outbox.isEmpty()) { m_outTimer->stop(); return; }
+    Queued &q = m_outbox.first();
+    const qint64 n = now();
+    const bool forced = (n - q.at) >= OUTBOX_MAX_WAIT_MS;
+    // This line's random slot, drawn once when it was queued: more slots the
+    // busier the frequency and the more stations are on it.
+    const int stations = activeStations() + 1;
+    const int nSlots = m_chan == Chan::Normal ? 2
+                    : qMin(SLOT_MAX, m_chan == Chan::Busy ? stations : 2 * stations);
+    const double r = q.jitterMs / (double)(LBT_JITTER_MS + 1);         // 0..1, fixed per line
+    const int backoff = (int)(r * nSlots) * SLOT_MS + (int)(r * nSlots * 1000) % 300;
+    const qint64 othersQuiet = n - m_lastHeardTs;
+    const bool ownDone = n >= m_ownAirEnd;
+    // The slot is counted down only while the frequency is clear, and the count
+    // is kept when someone keys up (like Wi-Fi): a line that has waited long
+    // is next - it never starts over, so no line starves behind newer ones.
+    const bool clearNow = (m_chan == Chan::Normal)
+                          ? othersQuiet >= LBT_CLEAR_MS
+                          : (n - qMax(m_lastHeardTs, m_ownAirEnd)) >= QUIET_GAP_MS;
+    if (clearNow) q.idleMs += OUTBOX_TICK_MS;
+    const bool slotDone = clearNow && q.idleMs >= backoff;
+    bool go = false;
+    if (m_chan == Chan::Normal) {
+        // Listen before talk: the others silent for a moment, plus this line's slot.
+        go = slotDone || (forced && othersQuiet >= QUIET_GAP_MS);
+    } else {
+        // Like an operator listening: once the others have been silent for a
+        // while, it IS clear - no need to wait for the averages to come down.
+        const bool calm = othersQuiet >= CLEAR_RELEASE_MS && ownDone;
+        const int est = airMs(q.text.toUtf8().size() + 110);   // header + signature
+        const bool share = ownChatAirMs() + est <= budgetMs();
+        go = slotDone && (share || forced || calm);
+    }
+    if (!go) return;
+    // The line leaves - and other lines of ours waiting for the same room ride
+    // along in the same frame, under one signature, while it stays small.
+    QList<Queued> batch { m_outbox.takeFirst() };
+    const QString room = batch.first().to.toUpper();
+    int next = m_seq.value(room, 0) + 1;
+    auto payloadFor = [&](const QList<Queued> &b) {
+        QStringList c;
+        int n = next;
+        for (const Queued &q : b)
+            c << CHAT_PREFIX + m_addr + '|' + room + '|' + m_seqDay + "000000|"
+                 + QString::number(n++) + '|' + q.text;
+        return c.join(LINE_SEP);
+    };
+    for (int i = 0; i < m_outbox.size() && batch.size() < BUNDLE_MAX_LINES; ) {
+        if (m_outbox[i].to.toUpper() != room) { ++i; continue; }
+        QList<Queued> trial = batch;
+        trial << m_outbox[i];
+        if (buildFrame(payloadFor(trial)).size() > m_maxFrame) break;
+        batch << m_outbox.takeAt(i);
+    }
+    sendChatLines(batch);
+    if (m_outbox.isEmpty()) m_outTimer->stop();
 }

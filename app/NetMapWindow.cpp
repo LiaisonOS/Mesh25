@@ -542,6 +542,7 @@ void NetMapWindow::placeNodes(const QMap<QString, QPointF> &pos, bool attachedLa
         NodeItem *node = new NodeItem(n.call, R, this, m_mapMode);   // push-pin on the map
         const qint64 ageMin = n.lastHeard ? (now - n.lastHeard) / 60000 : 0;
         QColor fill = n.me ? QColor("#4ade80")
+                    : n.twoHop ? QColor("#b085f5")            // reached through a relay
                     : ageMin < 10 ? QColor("#6cb6ff")
                     : ageMin < 30 ? QColor("#e0a33a")
                                   : QColor("#888888");
@@ -559,6 +560,7 @@ void NetMapWindow::placeNodes(const QMap<QString, QPointF> &pos, bool attachedLa
                 const int km = (int) std::lround(Geo::distanceKm(selfLat, selfLon, n.lat, n.lon));
                 text += QString("  (%1 km)").arg(km);
             }
+            if (n.twoHop && !n.via.isEmpty()) text += "  via " + n.via.join(", ");
             QGraphicsSimpleTextItem *lbl = new QGraphicsSimpleTextItem(text, node);
             lbl->setBrush(QBrush(QColor(m_dark ? "#eee" : "#141414")));
             QFont lf = lbl->font(); lf.setPointSize(11); lf.setBold(n.me); lbl->setFont(lf);
@@ -730,6 +732,21 @@ void NetMapWindow::drawMap()
         if (n.hasPos)
             pos[n.call] = QPointF(MapTiles::lonToTileX(n.lon, z) * ts,
                                   MapTiles::latToTileY(n.lat, z) * ts);
+    // A second-hop station with no grid of its own: pin it beside the station
+    // that hears it (spread around it), linked to it - so the net shows whole.
+    {
+        QMap<QString, int> around;
+        for (const Node &n : m_nodes) {
+            if (n.hasPos || !n.twoHop) continue;
+            for (const QString &v : n.via)
+                if (pos.contains(v)) {
+                    const int k = around[v]++;
+                    const double ang = 0.6 + k * 1.1;
+                    pos[n.call] = pos[v] + QPointF(std::cos(ang) * 60.0, std::sin(ang) * 60.0);
+                    break;
+                }
+        }
+    }
     // Worst case: stations almost on top of each other. Spread the pin tips so no
     // pin hides another, springing back toward the true point; for any pin pushed
     // off its spot, drop a small marker on the true location + a leader line.
@@ -1008,6 +1025,7 @@ void NetMapWindow::placeMapLabels(const QMap<QString, QPointF> &pos)
             const int km = (int) std::lround(Geo::distanceKm(selfLat, selfLon, n.lat, n.lon));
             text += QString("  (%1 km)").arg(km);
         }
+        if (n.twoHop && !n.via.isEmpty()) text += "  via " + n.via.join(", ");
         L l; l.call = n.call; l.text = text; l.anchor = pos[n.call];
         l.w = fm.horizontalAdvance(text) + 8.0; l.h = fm.height() + 4.0;
         labels.append(l);

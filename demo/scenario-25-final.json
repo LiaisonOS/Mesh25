@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "title": "Mesh25 2.5 final - relays, hop ACK, traceroute, range test, route health",
+  "author": "Sylvain Deguire (VA2OPS)",
+  "notes": [
+    "Five stations: two roof bases (VA2OPS-1, VA2OPS-2, ~5 W) and three HTs on laptops",
+    "(VA2GWM, VE2GWM, VA2OPS-3, under 1 W). The HTs must NOT hear each other, only the",
+    "bases - that is what makes the 2.5 relaying work. On a bench, make each HT deaf to",
+    "the other two (drill build): VA2GWM: mesh25-deaf.sh VE2GWM VA2OPS-3 ;",
+    "VE2GWM: mesh25-deaf.sh VA2GWM VA2OPS-3 ; VA2OPS-3: mesh25-deaf.sh VA2GWM VE2GWM.",
+    "Bases: no deaf list. Restart the Mesh25 mode after setting it.",
+    "Give each station its own grid (Station menu) - the relay order uses positions.",
+    "Load this file on all 5 (Shift+Ctrl+L), then ROLL VA2OPS-1 only (Shift+Ctrl+R).",
+    "Nothing starts before VA2OPS-1 says [S1] on CQ (a stray beacon cannot start it).",
+    "Everyone else starts on hearing its cue. Lines are tagged [S1]..[S7].",
+    "Scene 6 needs the operator of VA2OPS-3: when your station says [S6] going QRT,",
+    "turn the HT OFF. Turn it back ON within 2 minutes after VA2GWM's second DM is",
+    "marked not delivered (x) - VA2GWM calls you back at [S7].",
+    "What to watch: [S2] HT lines reach the other HTs through ONE base (one copy);",
+    "[S3] DM shows hourglass, then 'at <base>', then a check mark; [S4] traceroute",
+    "window shows the way there and back; [S5] Range test window on every station;",
+    "[S6] Learned routes > Health shows the hop to VA2OPS-3 down; [S7] back to ok.",
+    "Logs: ~/.local/share/liaisonos/mesh25/scenario-<call>.log on each station."
+  ],
+  "room": "CQ",
+  "abort_phrase": "STOP NET",
+  "limits": {
+    "max_tx_per_station_per_minute": 4,
+    "cue_timeout_seconds": 1200
+  },
+  "cast": [
+    { "station": "VA2OPS-1", "role": "Roof base 1 - ROLL THIS ONE. Beacons, relays." },
+    { "station": "VA2OPS-2", "role": "Roof base 2 - beacons, relays." },
+    { "station": "VA2GWM",   "role": "HT 1 - opens the net, DMs VE2GWM, traceroute, route health." },
+    { "station": "VE2GWM",   "role": "HT 2 - answers, range test pings (walk/drive away if you can)." },
+    { "station": "VA2OPS-3", "role": "HT 3 - answers, then goes QRT (radio OFF) for route health." }
+  ],
+  "scenes": [
+    {
+      "scene": 1,
+      "name": "Beacons - everyone learns who hears whom (two rounds)",
+      "cues": [
+        { "id": "s1go", "station": "VA2OPS-1", "note": "ROLL THIS ONE. Everyone else waits for this exact line.",
+          "action": { "type": "tx", "to": "CQ", "text": "[S1] VA2OPS-1 starting the 2.5 drill - beacons follow." } },
+        { "id": "s1b1", "station": "VA2OPS-1", "delay_ms": 4000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1b2", "station": "VA2OPS-2",
+          "expect": { "event": "rx", "contains": "[S1] VA2OPS-1 starting" }, "delay_ms": 6000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1b3", "station": "VA2GWM",
+          "expect": { "event": "rx", "contains": "[S1] VA2OPS-1 starting" }, "delay_ms": 12000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1b4", "station": "VE2GWM",
+          "expect": { "event": "rx", "contains": "[S1] VA2OPS-1 starting" }, "delay_ms": 18000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1b5", "station": "VA2OPS-3",
+          "expect": { "event": "rx", "contains": "[S1] VA2OPS-1 starting" }, "delay_ms": 24000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1r1", "station": "VA2OPS-1", "note": "Second round: the lists now name everyone.",
+          "delay_ms": 45000, "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1r2", "station": "VA2OPS-2", "delay_ms": 45000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1r3", "station": "VA2GWM", "delay_ms": 45000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1r4", "station": "VE2GWM", "delay_ms": 45000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s1r5", "station": "VA2OPS-3", "delay_ms": 45000,
+          "action": { "type": "beacon", "action": "once" } }
+      ]
+    },
+    {
+      "scene": 2,
+      "name": "Room relay - the HTs talk on CQ through the bases",
+      "cues": [
+        { "id": "s2a", "station": "VA2GWM",
+          "note": "VE2GWM and VA2OPS-3 cannot hear this directly: one base passes it on (farthest first).",
+          "delay_ms": 30000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S2] VA2GWM on the HT, QRV on CQ. Who copies me?" } },
+        { "id": "s2b", "station": "VE2GWM",
+          "expect": { "event": "rx", "from": "VA2GWM", "contains": "[S2]" }, "delay_ms": 4000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S2] VE2GWM copies VA2GWM through a base. Good morning." } },
+        { "id": "s2c", "station": "VA2OPS-3",
+          "expect": { "event": "rx", "from": "VE2GWM", "contains": "[S2]" }, "delay_ms": 4000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S2] VA2OPS-3 copies you both, all through the roof stations." } }
+      ]
+    },
+    {
+      "scene": 3,
+      "name": "DM through a relay - hop ACK, delivery ACK",
+      "cues": [
+        { "id": "s3a", "station": "VA2GWM",
+          "note": "Opens a talk with VE2GWM: the way is picked from what was learned (a base).",
+          "expect": { "event": "rx", "contains": "[S2] VA2OPS-3 copies" }, "delay_ms": 6000,
+          "action": { "type": "tx", "to": "VE2GWM", "text": "[S3] Private to VE2GWM: do you copy this DM? Please confirm." } },
+        { "id": "s3b", "station": "VE2GWM",
+          "expect": { "event": "rx", "from": "VA2GWM", "contains": "[S3]" }, "delay_ms": 5000,
+          "action": { "type": "tx", "to": "VA2GWM", "text": "[S3] Copied your DM fine. Replying the same way." } }
+      ]
+    },
+    {
+      "scene": 4,
+      "name": "Traceroute VA2GWM -> VA2OPS-3",
+      "cues": [
+        { "id": "s4a", "station": "VA2GWM",
+          "expect": { "event": "rx", "from": "VE2GWM", "contains": "[S3] Copied" }, "delay_ms": 8000,
+          "action": { "type": "trace", "target": "VA2OPS-3" } },
+        { "id": "s4b", "station": "VA2OPS-3",
+          "expect": { "event": "trace-answered", "from": "VA2GWM" }, "delay_ms": 6000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S4] VA2OPS-3 answered the traceroute from VA2GWM." } },
+        { "id": "s4c", "station": "VA2GWM",
+          "expect": { "event": "rx", "contains": "[S4] VA2OPS-3 answered" }, "delay_ms": 4000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S4] Traceroute done, see my window. VE2GWM, range test please." } }
+      ]
+    },
+    {
+      "scene": 5,
+      "name": "Range test - VE2GWM sends 5 pings, 30 s apart",
+      "cues": [
+        { "id": "s5a", "station": "VE2GWM",
+          "note": "Walk or drive away during the 5 pings if you can. Every station logs them.",
+          "expect": { "event": "rx", "from": "VA2GWM", "contains": "[S4] Traceroute done" }, "delay_ms": 6000,
+          "action": { "type": "range-ping", "run": "S5", "n": 1, "of": 5 } },
+        { "id": "s5b", "station": "VE2GWM", "delay_ms": 30000,
+          "action": { "type": "range-ping", "run": "S5", "n": 2, "of": 5 } },
+        { "id": "s5c", "station": "VE2GWM", "delay_ms": 30000,
+          "action": { "type": "range-ping", "run": "S5", "n": 3, "of": 5 } },
+        { "id": "s5d", "station": "VE2GWM", "delay_ms": 30000,
+          "action": { "type": "range-ping", "run": "S5", "n": 4, "of": 5 } },
+        { "id": "s5e", "station": "VE2GWM", "delay_ms": 30000,
+          "action": { "type": "range-ping", "run": "S5", "n": 5, "of": 5 } },
+        { "id": "s5f", "station": "VE2GWM", "delay_ms": 10000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S5] Range test done, 5 pings sent. Check your Range test windows." } }
+      ]
+    },
+    {
+      "scene": 6,
+      "name": "Route health - VA2OPS-3 goes off the air, DMs to it fail",
+      "cues": [
+        { "id": "s6a", "station": "VA2OPS-3",
+          "expect": { "event": "rx", "from": "VE2GWM", "contains": "[S5] Range test done" }, "delay_ms": 5000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S6] VA2OPS-3 going QRT now - operator: turn this HT OFF." } },
+        { "id": "s6b", "station": "VA2GWM",
+          "note": "Two DMs to a station that is off: each resent 3 times, then not delivered.",
+          "expect": { "event": "rx", "contains": "[S6] VA2OPS-3 going QRT" }, "delay_ms": 45000,
+          "action": { "type": "tx", "to": "VA2OPS-3", "text": "[S6] VA2OPS-3 are you still there? (1)" } },
+        { "id": "s6c", "station": "VA2GWM", "delay_ms": 20000,
+          "action": { "type": "tx", "to": "VA2OPS-3", "text": "[S6] VA2OPS-3 are you still there? (2)" } },
+        { "id": "s6d", "station": "VA2GWM",
+          "expect": { "event": "dm-failed" },
+          "action": { "type": "none" } },
+        { "id": "s6e", "station": "VA2GWM",
+          "note": "Second DM not delivered: the hop to VA2OPS-3 is now down (Learned routes > Health).",
+          "expect": { "event": "dm-failed" }, "delay_ms": 3000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S6] Two DMs to VA2OPS-3 lost: its hop is marked down. VA2OPS-3, turn the HT back ON." } }
+      ]
+    },
+    {
+      "scene": 7,
+      "name": "VA2OPS-3 back on the air - the route heals",
+      "cues": [
+        { "id": "s7a", "station": "VA2GWM", "note": "2 minutes for VA2OPS-3 to power up again.",
+          "delay_ms": 120000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S7] VA2OPS-3, are you back? Please answer me direct." } },
+        { "id": "s7b", "station": "VA2OPS-3",
+          "note": "A beacon first: it names the bases this station hears, so the others see its hop working again.",
+          "expect": { "event": "rx", "from": "VA2GWM", "contains": "[S7]" }, "delay_ms": 5000,
+          "action": { "type": "beacon", "action": "once" } },
+        { "id": "s7b2", "station": "VA2OPS-3", "delay_ms": 10000,
+          "action": { "type": "tx", "to": "VA2GWM", "text": "[S7] Back on the air, VA2OPS-3 here." } },
+        { "id": "s7c", "station": "VA2GWM",
+          "expect": { "event": "rx", "from": "VA2OPS-3", "contains": "[S7] Back" }, "delay_ms": 5000,
+          "action": { "type": "tx", "to": "CQ", "text": "[S7] Welcome back VA2OPS-3. End of the 2.5 drill, thanks all. 73" } }
+      ]
+    }
+  ]
+}

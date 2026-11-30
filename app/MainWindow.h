@@ -25,6 +25,7 @@ class KissTnc;
 class MeshEngine;
 namespace mesh25 { class Keystore; }
 class QTextEdit;
+class QFile;
 class QLineEdit;
 class QPushButton;
 class QLabel;
@@ -74,6 +75,12 @@ private slots:
     void loadScenario();
     void rollScenario();
     void stopScenario();
+    bool loadStress(const QString &file);   // a scenario file with a "stress" block
+    void startStress();
+    void stopStress();
+    void stressTick();
+    void stressFinish();
+    void stressLog(const QString &type, const QJsonObject &o);
 #endif
     void sendCurrent();
     void promptJoinRoom();
@@ -106,7 +113,9 @@ private slots:
     void openParkBox();               // open the Mail window's Park folder
     void openKeys();                  // key management: identity + known station keys
     void openPathfinder();
+    void openTrace(const QString &target = QString());   // Network ▸ Traceroute…
     void openNetworkMap();
+    void openRoutes();                // learned links + routes (route learning, step 1)
     void openHelp();                  // bilingual usage guide
     void openAbout();                 // bilingual about + ChatterVox credit
     void sendMesh(bool urgent = false);
@@ -118,7 +127,14 @@ private:
         QString who, text, meta;
         bool mine = false;
         bool system = false;
+        // numbered chat: author address, sender's UTC day and number
+        QString origin, day;
+        int seq = 0;
+        qint64 at = 0;          // when it was said (author's clock if known), ms UTC
+        int state = 0;          // MsgNormal / MsgMissing / MsgLate / MsgLost / ...
+        QString qid;            // a line of ours held in the outbox
     };
+    enum { MsgNormal = 0, MsgMissing = 1, MsgLate = 2, MsgLost = 3, MsgWaiting = 4, MsgUnsent = 5 };
     // The active colour palette (preset + any custom overrides applied).
     struct Theme {
         QString winBg, panelBg, text, meta, sys, nameMine, nameOther,
@@ -132,12 +148,35 @@ private:
     void joinRoom(const QString &code);
     QTextEdit *ensureTab(const QString &key, const QString &display, bool closable);
     void appendMessage(const QString &channelKey, const QString &who,
-                       const QString &text, const QString &meta, bool mine);
+                       const QString &text, const QString &meta, bool mine,
+                       const QString &origin = QString(), const QString &day = QString(),
+                       int seq = 0, qint64 at = 0);
     void appendSystem(const QString &channelKey, const QString &text);
+    // numbered chat: a hole, a line that arrived late, a line given up on
+    int  findSeq(const QString &channelKey, const QString &origin, const QString &day,
+                 int seq, bool placeholderOnly) const;
+    void showGap(const QString &channelKey, const QString &origin, const QString &day,
+                 int seq, int beforeSeq);
+    void showLate(const QString &channelKey, const Msg &m);
+    void showLost(const QString &channelKey, const QString &origin, const QString &day, int seq);
+    void showQrt(const QString &from, const QStringList &channels);
+    void finishSignOff();
+    void updatePaceHint();               // status line while the frequency is busy
+    bool cancelLastWaiting();            // Esc on an empty input: take a held line back
     void markUnread(const QString &channelKey);
     QString activeChannelKey() const;
     QString roomDisplay(const QString &code) const;
     void setStatus(const QString &text, const QString &color);
+    // KISS link banner: shown while the TNC is not connected, with Reconnect.
+    class QFrame *m_kissBar = nullptr;
+    class QLabel *m_kissLbl = nullptr;
+    void showKissBar(bool down, const QString &detail = QString());
+    class QTimer *m_kissHide = nullptr;    // the banner goes only after the link held 10 s
+    bool m_kissManual = false;             // our own Reconnect: not a drop
+    bool m_kissWaitRadio = false;          // port open again after a drop, radio not heard yet
+    void kissRadioHeard();
+    qint64 m_txFailNoted = 0;              // last "not sent" note (one per 20 s)                 // a frame came in: the radio is really there
+    QList<qint64> m_kissDrops;             // when the link dropped (last 5 min shown)
     static QString verifyBadge(const QString &verification);
 
     // Theming / settings
@@ -188,6 +227,13 @@ private:
     QString      m_typeText;                     // full line being "typed"
     int          m_typePos   = 0;
     ScenarioRunner *m_scenario      = nullptr;   // scripted drill runner
+    QTimer      *m_stressTimer = nullptr;        // next auto-chatter line
+    QFile       *m_stressFile  = nullptr;        // stress-<station>-<time>.log
+    int          m_stressCount = 0;
+    qint64       m_stressEnd   = 0;              // stop sending at (ms)
+    bool         m_stressArmed = false;          // loaded, waiting for Shift+Ctrl+R
+    int          m_stressMinutes = 10, m_stressMinS = 3, m_stressMaxS = 10, m_stressDrop = 0;
+    QStringList  m_stressRooms;
 #endif
     QLabel      *m_gpsLabel = nullptr;      // live position / source indicator
     void         updateGpsLabel();
@@ -222,12 +268,38 @@ private:
 
     // Stations-on-Air roster (beacon-driven) — a reachability TREE: direct
     // neighbours at the top, stations reachable *through* them nested under.
-    struct Station { QString comment; QString grid; QStringList neighbors; QDateTime lastHeard; };
+    struct Station { QString comment; QString grid; QStringList neighbors; QDateTime lastHeard;
+                     bool qrt = false; QDateTime qrtAt; };
     QTreeWidget *m_roster = nullptr;
+    // DM tabs reached through a relay (Pathfinder / relayed message): replies
+    // typed there go through that same relay, until the station is heard
+    // sending us a direct DM.
+    QHash<QString, QString> m_tabRelay;    // DM tab (callsign) -> relay
+    void setTabRelay(const QString &call, const QString &via);
+    // We know call hears US directly: the learned link us -> call is
+    // confirmed (hearing call only proves call -> us; links can be one-way).
+    bool directConfirmed(const QString &call) const;
+    // A DM line we sent: ⏳ / ✓ delivered / ↻ resent n/3 / ✗ not delivered.
+    void setDmStatus(const QString &channel, const QString &day, int seq, const QString &status);
+    void sendDmVia(const QString &target, const QString &via, const QString &text);
+    bool drillActive() const;        // a scenario armed/running or a stress test: no auto beacons
+    // The way to reach call for a DM, chosen each time: "" = direct, a relay,
+    // or "*mesh" when nothing at all is known (flood, as Send via mesh did).
+    QString bestPath(const QString &call) const;
+    bool isRoomTab(const QString &key) const;
+    void sendDmText(const QString &to, const QString &text);   // through bestPath()
+    QStringList knownStations() const;          // direct + second hop (beacons)
+    QSet<QString> m_joinedRooms;                // rooms we joined (not DMs)
+    QSet<QString> m_oneWayNoted;           // tabs already told "heard, but not hearing us"
+    QDialog     *m_routesDlg = nullptr;     // Network ▸ Learned routes
+    QTreeWidget *m_routesTree = nullptr;
+    QTreeWidget *m_linksTree = nullptr;
+    void fillRoutes(const QVariantMap &d);
     QMap<QString, Station> m_stations;   // callsign -> last beacon
     QMap<QString, QSet<QString>> m_pathReach;  // relay -> targets discovered via Pathfinder
     QMap<QString, QString>       m_meshPending; // mesh-id -> dest, awaiting delivery ack
-    QSet<QString> m_expanded;            // top-level callsigns currently expanded
+    QSet<QString> m_expanded;
+    QSet<QString> m_collapsedByUser;   // closed by hand: keep it closed            // top-level callsigns currently expanded
     QTimer      *m_ageTimer = nullptr;   // refreshes "Xm ago" + expiry
 
     // Beacon settings (persisted)
@@ -239,6 +311,11 @@ private:
     QAction *m_beaconToggleAction = nullptr;
     QAction *m_beaconAtStartAction = nullptr;
     bool     m_ready = false;
+    bool     m_signedOff = false;        // QRT went out: the next close is final
+    int      m_flushTries = 0;
+    QString  m_paceState = "normal";     // engine's view of the frequency
+    int      m_waiting = 0;              // our lines held in the outbox
+    bool     m_paceHinted = false;
 
     MailWindow *m_mail = nullptr;
 
@@ -259,7 +336,14 @@ private:
     QListWidget *m_pathList   = nullptr;
     QString      m_pathTarget;
 
+    // Traceroute window. Non-null only while it is open.
+    QDialog     *m_traceDialog = nullptr;
+    QListWidget *m_traceList   = nullptr;
+    void traceLine(const QString &text, const QString &color);
+
     NetMapWindow *m_netmap = nullptr;
+    class RangeTestWindow *m_range = nullptr;   // Network ▸ Range test…
+    class RangeTestWindow *rangeWindow();
 
     // Live GPS from gpsd (localhost:2947) → precise beacon position for a
     // mobile station. Falls back to user.json grid when there's no fix.
