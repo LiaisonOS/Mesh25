@@ -59,8 +59,6 @@ public:
     bool mapMode() const { return m_mapMode; }
     void onMapWheel(int steps);       // +in / -out → change tile zoom level
     void scheduleViewportTiles();     // coalesced: what pan/resize should call
-    void offerMapDownload();          // no tiles → explain + offer the downloader
-    void openTileDownloader();        // hand off to et-tile-downloader (port 5056)
     void showTilesetList();           // catalog list: installed / not, pick one
     void ensureViewportTiles();       // lazily render tiles covering the visible area
     void showHoverCallsign(const QString &call, const QPointF &at);  // pin hover → callsign popup
@@ -107,4 +105,17 @@ private:
     QTimer         *m_tileTimer = nullptr;
     bool            m_mapLabels = false; // map view: show callsign labels (persisted) vs hover-only
     QPushButton    *m_labelBtn  = nullptr;
+    // Provider attribution overlay (required when an online-cache source
+    // draws; empty and hidden for mbtiles).
+    class QLabel   *m_attrib = nullptr;
+    // On-demand online fetcher for the pinned cache source (phase 2): a
+    // missing viewport tile is fetched and stored into the shared cache.
+    class TileFetcher *m_fetch = nullptr;
+    bool            m_fetchOnline = true;  // Tiles dialog checkbox (persisted)
+    bool            m_forceFetch = false;  // next viewport pass re-downloads all
+    // Fetch status strip (top-left of the map): problems stay red until
+    // resolved, progress info fades out — "nothing downloads" is never silent.
+    class QLabel   *m_fetchNote = nullptr;
+    QTimer         *m_fetchNoteHide = nullptr;
+    class QProgressBar *m_fetchBar = nullptr;  // batch % under the status strip
 };

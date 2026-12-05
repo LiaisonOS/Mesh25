@@ -112,11 +112,23 @@ private:
     // --- beacons ---
     void sendBeacon();
     void scheduleBeacon(int delayMs);
+    // A station our last beacon did not list (heard directly, or learned from
+    // the cluster peer): bring the next beacon forward so the net — and the
+    // other band — see it in seconds, not a whole interval later.
+    void nudgeBeacon(const QString &call);
     qint64 m_lastBeaconTs = 0;               // our last beacon went out
     QSet<QString> m_lastBeaconNeigh;         // the neighbours it listed
     // Each station's last beacon: who it hears (route learning + room relay).
     struct HeardList { qint64 ts = 0; QStringList calls; QString grid; };
     QHash<QString, HeardList> m_beaconHeard; // station (upper) -> its beaconed neighbours
+    // Every grid we know: first-hand (the station's own beacon heard here) or
+    // second-hand (a neighbour's beacon field 3, or gossip field 4). Feeds our
+    // own beacon's fields 3/4 so positions cross any number of hops, and the
+    // GUI map ("grid" event). First-hand is never downgraded by second-hand.
+    struct KnownGrid { QString grid; qint64 ts = 0; bool firstHand = false; };
+    QHash<QString, KnownGrid> m_gridTable;   // base call (upper) -> grid
+    void learnGrid(const QString &call, const QString &grid, bool firstHand);
+    int m_gossipCursor = 0;                  // round-robin over the table
     // Room relay for a hidden station: a room line heard directly from its
     // author is passed on (exact frame) when a station that hears US does not
     // hear the author (from the beacons). One copy: a copy heard first cancels.
@@ -134,6 +146,24 @@ private:
     int  beaconIntervalMs();
     int  beaconSlotDelayMs() const;
     quint32 beaconPhase() const;
+
+    // --- cluster (PLAN-cluster.md): two rigs, two bands, ONE station ---
+    // Frames cross the LAN bridge byte-identical (signatures stay valid) and
+    // go on this band through the same paced path as a room relay. One rule
+    // stops loops and double copies: the same bytes go on one band at most
+    // once per window.
+    bool m_clusterOn = false;
+    QHash<QByteArray, qint64> m_clusterSeen;   // hash(frame bytes) -> last carried here
+    QSet<QString> m_clusterHeard;              // stations known only through the peer
+    QTimer *m_clusterRosterTimer = nullptr;    // debounced roster push to the peer
+    static bool clusterBridgeable(const QString &message);
+    bool clusterSeenRecently(const QByteArray &info, bool stamp);
+    void clusterShare(const QString &source, const QString &dest,
+                      const QString &message, const QByteArray &info);
+    void clusterRx(const QVariantMap &d);        // a frame from the other band
+    void clusterRosterRx(const QVariantMap &d);  // the other band's heard table
+    void clusterRosterOut();
+    void scheduleClusterRoster();
 
     // --- parking ---
     void loadParked();
@@ -215,6 +245,7 @@ private:
     bool     m_beaconEnabled = false;
     QString  m_beaconText = "QRV";
     QString  m_beaconGrid;
+    QString  m_beaconPos;    // precise "lat;lon" (GPS/profile), "" = grid only
     int      m_beaconBaseMin = 15;
     bool     m_beaconGpsTime = false;
 
@@ -238,6 +269,13 @@ private:
         QTimer *timer = nullptr;
     };
     QHash<QString, Stream> m_streams;
+    // The receive side of numbered chat survives a restart (battery change,
+    // reboot): what was heard today is reloaded, so a hole that spans the
+    // outage is still detected and asked for. Debounced save on change.
+    void loadStreams();
+    void saveStreams() const;
+    void scheduleStreamSave();
+    QTimer *m_streamSaveTimer = nullptr;
     // original frames (signature intact) so we can answer a request: "origin|room|day|seq"
     struct Held { QByteArray info; qint64 ts; };
     QHash<QString, Held>   m_held;
@@ -270,6 +308,12 @@ private:
     struct DmPend { QString room, day, via; int seq = 0; int tries = 0; QTimer *timer = nullptr;
                     QTimer *hopTimer = nullptr; bool hopSeen = false; };   // via a relay: did it pass it on?
     QHash<QString, DmPend> m_dmPend;      // "room|day|seq" -> waiting for its ACK
+    // DM lines we gave up on (✗): kept a while so a LATE ACK — the recipient
+    // came back (battery change) and finally got the line, maybe recovered
+    // over the cluster — still flips ✗ to "delivered (late)" instead of being
+    // dropped. key "room|day|seq" -> when we gave up.
+    QHash<QString, qint64> m_dmGaveUp;
+    static constexpr qint64 DM_GAVEUP_KEEP_MS = 26LL * 3600 * 1000;
     void armDmTimer(const QString &key);
     void armHopTimer(const QString &key);   // implicit hop ACK: the relay must be heard passing it on
     void dmTimeout(const QString &key);

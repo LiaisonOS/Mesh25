@@ -42,12 +42,17 @@
 #include <QScrollBar>
 #include <QFontMetrics>
 #include <QSettings>
+#include <QCheckBox>
+#include <QProgressBar>
+#include "TileFetcher.h"
+#include "TileSourcesDialog.h"
 #include <QTimer>
 #include <QMessageBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QListWidget>
 #include <QFileInfo>
+#include <QLocale>
 #include <QProcess>
 #include <QDesktopServices>
 #include <QUrl>
@@ -327,14 +332,6 @@ NetMapWindow::NetMapWindow(QWidget *parent)
     m_mapBtn = new QPushButton("🗺 Map", this);
     m_mapBtn->setCheckable(true);
     m_mapBtn->setToolTip("Show an offline geographic map under the stations");
-    // No tiles: keep the button LIVE but non-checkable, so clicking it explains
-    // what is missing and offers the downloader. A dead greyed button just
-    // looks broken and leaves the operator with nowhere to go.
-    if (!m_tiles.available()) {
-        m_mapBtn->setCheckable(false);
-        m_mapBtn->setToolTip("No offline map tiles installed — click for how to get them");
-        connect(m_mapBtn, &QPushButton::clicked, this, [this] { offerMapDownload(); });
-    }
     connect(m_mapBtn, &QPushButton::toggled, this, [this](bool on) {
         m_mapMode = on;
         m_mapBtn->setText(on ? "🕸 Graph" : "🗺 Map");
@@ -347,6 +344,7 @@ NetMapWindow::NetMapWindow(QWidget *parent)
     });
     // Map view: show callsign labels on the pins vs hover-only. Remembered.
     m_mapLabels = QSettings().value("netmap/showCallsigns", false).toBool();
+    m_fetchOnline = QSettings().value("netmap/fetchMissing", true).toBool();
     m_labelBtn = new QPushButton("🏷 Calls", this);
     m_labelBtn->setCheckable(true);
     m_labelBtn->setChecked(m_mapLabels);
@@ -549,6 +547,10 @@ void NetMapWindow::placeNodes(const QMap<QString, QPointF> &pos, bool attachedLa
         node->setBrush(QBrush(fill));
         node->setPen(QPen(QColor("#111")));
         node->setPos(pos[n.call]);
+        // Map view: a pin keeps the SAME size on screen whatever the zoom or
+        // the first-fit scale — scene-sized pins vanished when the view fit a
+        // wide area. The tip stays exactly on the location.
+        if (m_mapMode) node->setFlag(QGraphicsItem::ItemIgnoresTransformations, true);
         m_scene->addItem(node);
         items[n.call] = node;
 
@@ -584,6 +586,9 @@ void NetMapWindow::placeNodes(const QMap<QString, QPointF> &pos, bool attachedLa
 
 void NetMapWindow::drawGraph()
 {
+    if (m_attrib) m_attrib->hide();     // attribution applies to the map view only
+    if (m_fetchNote) m_fetchNote->hide();
+    if (m_fetchBar) m_fetchBar->hide();
     const int W = 560, H = 420, M = 40;
     QMap<QString, QPointF> pos;
 
@@ -705,16 +710,33 @@ void NetMapWindow::drawMap()
         }
     if (npos == 0) { drawGraph(); return; }
 
-    // Choose tileset + initial zoom once (kept across pans; reset on toggle/±).
+    // Alone, or a tight cluster: pad the box so the opening view shows real
+    // map around the station, not a 200 m square of one street.
+    if (maxLat - minLat < 0.02) { const double c = (minLat + maxLat) / 2; minLat = c - 0.05; maxLat = c + 0.05; }
+    if (maxLon - minLon < 0.02) { const double c = (minLon + maxLon) / 2; minLon = c - 0.05; maxLon = c + 0.05; }
+
+    // Choose the provider + initial zoom once (kept across pans; reset on
+    // toggle/±). Pinned source wins; else OpenStreetMap.
     if (m_mapZoom < 0 || m_mapFile.isEmpty()) {
-        const MapTiles::Plan p = m_tiles.planFor(minLat, minLon, maxLat, maxLon, 4);
-        if (!p.ok) { drawGraph(); return; }
-        // An operator-pinned tileset (Tiles dialog) overrides the automatic
-        // choice; its own zoom range then bounds the ± / wheel steps.
-        m_mapFile = m_mapPinned.isEmpty() ? p.file : m_mapPinned;
-        m_mapZoom = p.z;
-        if (!m_tiles.zoomRange(m_mapFile, m_mapMinZ, m_mapMaxZ)) { m_mapMinZ = 0; m_mapMaxZ = p.z; }
-        m_mapZoom = std::max(m_mapMinZ, std::min(m_mapMaxZ, m_mapZoom));
+        m_mapFile = m_mapPinned.isEmpty() ? m_tiles.defaultFile() : m_mapPinned;
+        if (m_mapFile.isEmpty()) { drawGraph(); return; }
+        // Fit the stations (4 tiles/side), then open THREE levels wider and
+        // never above z12: a zoomed-out opening shows context, needs only a
+        // handful of tiles (fast even on a cold cache), and the operator can
+        // always zoom in.
+        const int kOpenMaxZ = 12;
+        int zmin = 1, zmax = 19;
+        m_tiles.zoomRange(m_mapFile, zmin, zmax);
+        m_mapZoom = zmin;
+        for (int z = zmax; z >= zmin; --z)
+            if ((int)std::floor(MapTiles::lonToTileX(maxLon, z)) - (int)std::floor(MapTiles::lonToTileX(minLon, z)) < 4
+             && (int)std::floor(MapTiles::latToTileY(minLat, z)) - (int)std::floor(MapTiles::latToTileY(maxLat, z)) < 4) {
+                m_mapZoom = z;
+                break;
+            }
+        m_mapZoom = std::max(zmin, std::min(m_mapZoom - 3, kOpenMaxZ));
+        m_mapMinZ = zmin;
+        m_mapMaxZ = zmax;
     }
     const int z = m_mapZoom;
 
@@ -724,6 +746,7 @@ void NetMapWindow::drawMap()
                                       (int)std::floor(MapTiles::lonToTileX(cLon, z)),
                                       (int)std::floor(MapTiles::latToTileY(cLat, z)));
     if (!probe.isNull() && probe.width() > 0) m_mapTs = probe.width();
+    else if (const int cts = m_tiles.tileSize(m_mapFile)) m_mapTs = cts;
     const int ts = m_mapTs;
 
     // Project nodes to absolute world pixels at z, then draw nodes/edges.
@@ -737,7 +760,9 @@ void NetMapWindow::drawMap()
     {
         QMap<QString, int> around;
         for (const Node &n : m_nodes) {
-            if (n.hasPos || !n.twoHop) continue;
+            // Also a roster station heard only through a relay (no beacon from
+            // it reaches us, so no grid): same treatment, beside who hears it.
+            if (n.hasPos || n.via.isEmpty()) continue;
             for (const QString &v : n.via)
                 if (pos.contains(v)) {
                     const int k = around[v]++;
@@ -792,11 +817,42 @@ void NetMapWindow::drawMap()
     const double pad = std::max({ nodeRect.width(), nodeRect.height(), (double) ts }) * 0.6;
     if (m_firstFit) {
         m_view->fitInView(nodeRect.adjusted(-pad, -pad, pad, pad), Qt::KeepAspectRatio);
+        // Tiles are meant to show near 1:1 on screen. Fitting a wide box at a
+        // high zoom level would otherwise land on a microscopic scale: the
+        // viewport then spans hundreds of tiles (the 400-tile clamp blanks
+        // everything but the centre) and fetching crawls. Clamp the scale —
+        // the viewport is then always a handful of tiles, at every zoom —
+        // and keep the stations centred.
+        const double s = m_view->transform().m11();
+        if (s < 0.75 || s > 1.6) {
+            const double want = s < 0.75 ? 0.75 : 1.6;
+            m_view->scale(want / s, want / s);
+            m_view->centerOn(nodeRect.center());
+        }
         m_firstFit = false;
     }
 
     m_tilesShown.clear();        // scene was cleared by redraw(); re-fill for the view
     ensureViewportTiles();
+
+    // Provider attribution — required whenever an online-cache source draws.
+    const QString att = m_tiles.attributionFor(m_mapFile);
+    if (!m_attrib) {
+        // Parent to the VIEWPORT, not the view: view coordinates include the
+        // scrollbars/frame, which pushed the label partly out of sight.
+        m_attrib = new QLabel(m_view->viewport());
+        m_attrib->setStyleSheet("background: rgba(255,255,255,180); color:#222;"
+                                "padding:1px 4px; font-size:10px;");
+        m_attrib->setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+    m_attrib->setText(att);
+    m_attrib->setVisible(!att.isEmpty());
+    if (!att.isEmpty()) {
+        m_attrib->adjustSize();
+        m_attrib->move(m_view->viewport()->width() - m_attrib->width() - 4,
+                       m_view->viewport()->height() - m_attrib->height() - 4);
+        m_attrib->raise();
+    }
 }
 
 // Render the raster tiles covering the currently-visible scene area (+margin).
@@ -829,6 +885,92 @@ void NetMapWindow::ensureViewportTiles()
         y0 = std::max(y0, cy - half); y1 = std::min(y1, y0 + side - 1);
     }
 
+    // Pinned online-cache source + fetching allowed: stand the fetcher up so
+    // missing viewport tiles below can be pulled and stored on the fly.
+    const bool wantFetch = m_fetchOnline && m_tiles.isCacheSource(m_mapFile);
+    {
+        // Log the gate once per state change — the first thing to read in
+        // tilefetch.log when "it does not even try".
+        static QString lastGate;
+        const QString gate = QString("gate: file=%1 fetchOnline=%2 isCacheSource=%3 force=%4 -> %5")
+                .arg(m_mapFile).arg(m_fetchOnline).arg(m_tiles.isCacheSource(m_mapFile))
+                .arg(m_forceFetch).arg(wantFetch ? "FETCHING ALLOWED" : "FETCHING BLOCKED");
+        if (gate != lastGate) { lastGate = gate; TileFetcher::log(gate); }
+    }
+    if (wantFetch) {
+        if (!m_fetch) {
+            m_fetch = new TileFetcher(this);
+            connect(m_fetch, &TileFetcher::tileStored, this, [this](int fz, int fx, int fy) {
+                // The miss was recorded in m_tilesShown; forget it so the
+                // coalesced re-pass actually draws the tile just stored. A
+                // re-downloaded tile may already be on screen: drop the old
+                // pixmap so the fresh one takes its place (not stacks on it).
+                const QString k = QString::number(fz) + "/" + QString::number(fx)
+                                + "/" + QString::number(fy);
+                m_tilesShown.remove(k);
+                auto it = m_tileItems.find(k);
+                if (it != m_tileItems.end()) {
+                    m_scene->removeItem(it.value());
+                    delete it.value();
+                    m_tileItems.erase(it);
+                }
+                scheduleViewportTiles();
+            });
+            connect(m_fetch, &TileFetcher::resumed, this, [this] {
+                // Back from the offline back-off: the fetch queue was dropped,
+                // so forget recorded misses and re-request the viewport.
+                m_tilesShown.clear();
+                scheduleViewportTiles();
+            });
+            connect(m_fetch, &TileFetcher::status, this, [this](const QString &msg, bool problem) {
+                if (!m_fetchNote) {
+                    m_fetchNote = new QLabel(m_view->viewport());
+                    m_fetchNote->setAttribute(Qt::WA_TransparentForMouseEvents);
+                    m_fetchNoteHide = new QTimer(this);
+                    m_fetchNoteHide->setSingleShot(true);
+                    connect(m_fetchNoteHide, &QTimer::timeout, m_fetchNote, &QWidget::hide);
+                }
+                m_fetchNote->setStyleSheet(problem
+                    ? "background:#5c1a1a; color:#ffd6d6; border:1px solid #cc4444;"
+                      "border-radius:4px; padding:2px 6px;"
+                    : "background:rgba(20,20,20,160); color:#dddddd;"
+                      "border-radius:4px; padding:2px 6px;");
+                m_fetchNote->setText(msg);
+                m_fetchNote->adjustSize();
+                m_fetchNote->move(8, 8);
+                m_fetchNote->show();
+                m_fetchNote->raise();
+                if (problem) m_fetchNoteHide->stop();   // red stays until it works again
+                else m_fetchNoteHide->start(3000);      // progress info fades out
+            });
+            connect(m_fetch, &TileFetcher::progress, this, [this](int done, int total) {
+                if (!m_fetchBar) {
+                    m_fetchBar = new QProgressBar(m_view->viewport());
+                    m_fetchBar->setFixedSize(220, 15);
+                    m_fetchBar->setAlignment(Qt::AlignCenter);
+                    m_fetchBar->setFormat("%p%  (%v / %m tiles)");
+                    m_fetchBar->setStyleSheet(
+                        "QProgressBar { background: rgba(20,20,20,160); color: #ffffff;"
+                        "               border: 1px solid #666666; border-radius: 3px;"
+                        "               font-size: 10px; }"
+                        "QProgressBar::chunk { background: #FFA500; border-radius: 2px; }");
+                    m_fetchBar->setAttribute(Qt::WA_TransparentForMouseEvents);
+                }
+                m_fetchBar->setMaximum(qMax(1, total));
+                m_fetchBar->setValue(qMin(done, total));
+                const bool active = total > 0 && done < total && m_mapMode;
+                m_fetchBar->setVisible(active);
+                if (active) {
+                    m_fetchBar->move(8, (m_fetchNote && m_fetchNote->isVisible())
+                                            ? m_fetchNote->height() + 12 : 8);
+                    m_fetchBar->raise();
+                }
+            });
+        }
+        for (const MapTiles::CacheSource &s : m_tiles.cacheSources())
+            if (s.file == m_mapFile) { m_fetch->setSource(s); break; }
+    }
+
     // Evict tiles that have scrolled out of the (margined) view, so panning
     // around does not accumulate decoded pixmaps forever.
     for (auto it = m_tileItems.begin(); it != m_tileItems.end(); ) {
@@ -840,6 +982,13 @@ void NetMapWindow::ensureViewportTiles()
         it = m_tileItems.erase(it);
     }
 
+    // Keep the attribution glued to the bottom-right of the VISIBLE area —
+    // this runs on every pan/resize pass, so a window resize can never leave
+    // it stranded half outside the view.
+    if (m_attrib && m_attrib->isVisible())
+        m_attrib->move(m_view->viewport()->width() - m_attrib->width() - 4,
+                       m_view->viewport()->height() - m_attrib->height() - 4);
+
     for (int ty = y0; ty <= y1; ++ty)
         for (int tx = x0; tx <= x1; ++tx) {
             // Key includes the zoom level: a stale key from another zoom must
@@ -849,7 +998,14 @@ void NetMapWindow::ensureViewportTiles()
             if (m_tilesShown.contains(key)) continue;
             m_tilesShown.insert(key);
             const QImage img = m_tiles.tile(m_mapFile, z, tx, ty);
-            if (img.isNull()) continue;
+            // Force pass ("Re-download view"): re-fetch even tiles the cache
+            // already holds — the stored copy may be wrong (polluted cache).
+            if (m_forceFetch && wantFetch && m_fetch->canFetch())
+                m_fetch->request(z, tx, ty, true);
+            if (img.isNull()) {
+                if (wantFetch && m_fetch->canFetch()) m_fetch->request(z, tx, ty);
+                continue;
+            }
             QGraphicsPixmapItem *pm = new QGraphicsPixmapItem(QPixmap::fromImage(img));
             pm->setPos(tx * ts, ty * ts);
             pm->setZValue(-10);
@@ -857,51 +1013,52 @@ void NetMapWindow::ensureViewportTiles()
             m_scene->addItem(pm);
             m_tileItems.insert(key, pm);
         }
+    m_forceFetch = false;        // one forced pass per "Re-download view" click
 }
 
-// The tileset list — the same catalog et-firstboot / et-tile-downloader show
-// (label + size + Installed), plus which one Mesh25 is currently drawing and a
-// way to pin a different one. Picking "Automatic" restores the normal choice:
-// highest-detail tileset covering the stations (see MapTiles::planFor).
+// The provider list — the shared LiaisonOS tile caches (one db per provider,
+// grown on demand while online, shared with YAAC), which one Mesh25 is
+// currently drawing, and a way to pin a different one. Picking "Automatic"
+// restores the normal choice: OpenStreetMap.
 void NetMapWindow::showTilesetList()
 {
-    const QList<MapTiles::CatalogEntry> cat = m_tiles.catalog();
-
     QDialog dlg(this);
-    dlg.setWindowTitle("Offline map tilesets");
+    dlg.setWindowTitle("Map providers (shared cache)");
     QVBoxLayout *lay = new QVBoxLayout(&dlg);
 
     QLabel *where = new QLabel(
-        "<b>Installed in:</b><br><tt>" +
-        (m_tiles.dir().isEmpty() ? MapTiles::canonicalDir() : m_tiles.dir()).toHtmlEscaped() +
-        "</tt>", &dlg);
+        "<b>Shared tile cache</b> (grown on demand while online, used by every "
+        "LiaisonOS app):<br><tt>" + MapTiles::cacheDir().toHtmlEscaped() + "</tt>", &dlg);
     where->setTextFormat(Qt::RichText);
+    where->setWordWrap(true);
     lay->addWidget(where);
 
     QListWidget *list = new QListWidget(&dlg);
-    QListWidgetItem *autoItem = new QListWidgetItem("Automatic — best coverage for the stations", list);
+    QListWidgetItem *autoItem = new QListWidgetItem(
+        "Automatic — OpenStreetMap (unless you pin another)", list);
     autoItem->setData(Qt::UserRole, QString());
-    int installedCount = 0;
-    for (const MapTiles::CatalogEntry &e : cat) {
-        QString text = e.label;
-        if (!e.size.isEmpty()) text += "   (" + e.size + ")";
-        text += e.installed ? "   ✔ Installed" : "   — not installed";
-        if (e.mandatory && !e.installed) text += " (required)";
+    for (const MapTiles::CacheSource &s : m_tiles.cacheSources()) {
+        if (!s.enabled) continue;              // the editor still shows them
+        QString text = "🌐 " + s.name;
+        const qint64 sz = QFileInfo(s.file).size();
+        if (sz > 4096) text += "   (" + QLocale().formattedDataSize(sz) + " cached)";
+        else           text += "   (empty — fills as you pan online)";
+        if (s.urlTemplate.contains("{api_key}") && s.apiKey.isEmpty())
+            text += "   — needs an API key";
         QListWidgetItem *it = new QListWidgetItem(text, list);
-        if (!e.installed) {
-            it->setFlags(it->flags() & ~Qt::ItemIsEnabled);   // present for reference only
-            it->setData(Qt::UserRole, QString());
-        } else {
-            ++installedCount;
-            // Store the absolute path of the installed copy.
-            for (const QString &f : m_tiles.files())
-                if (QFileInfo(f).fileName() == e.filename) { it->setData(Qt::UserRole, f); break; }
-            if (!m_mapPinned.isEmpty() && QFileInfo(m_mapPinned).fileName() == e.filename)
-                list->setCurrentItem(it);
-        }
+        it->setData(Qt::UserRole, s.file);
+        if (m_mapPinned == s.file) list->setCurrentItem(it);
     }
     if (m_mapPinned.isEmpty()) list->setCurrentItem(autoItem);
     lay->addWidget(list);
+
+    QCheckBox *fetchBox = new QCheckBox(
+        "Fetch missing tiles online (build the shared cache on demand)", &dlg);
+    fetchBox->setToolTip("With an online cache pinned: a tile not in the cache is "
+                         "downloaded from the provider and stored for ever — the same "
+                         "cache YAAC uses. Offline, the map shows what the cache holds.");
+    fetchBox->setChecked(m_fetchOnline);
+    lay->addWidget(fetchBox);
 
     QLabel *inUse = new QLabel(
         m_mapFile.isEmpty() ? QString("Not drawing a map yet.")
@@ -909,74 +1066,64 @@ void NetMapWindow::showTilesetList()
         &dlg);
     inUse->setTextFormat(Qt::RichText);
     lay->addWidget(inUse);
-    lay->addWidget(new QLabel(QString("%1 of %2 tilesets installed.")
-                              .arg(installedCount).arg(cat.size()), &dlg));
 
     QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    QPushButton *get = bb->addButton("Get more…", QDialogButtonBox::ActionRole);
-    bool wantDownloader = false;
-    connect(get, &QPushButton::clicked, &dlg, [&] { wantDownloader = true; dlg.reject(); });
+    QPushButton *edit = bb->addButton("Edit sources…", QDialogButtonBox::ActionRole);
+    edit->setToolTip("Providers, URL templates and API keys — saved in the shared "
+                     "LiaisonOS config, used by YAAC too.");
+    bool wantEdit = false;
+    connect(edit, &QPushButton::clicked, &dlg, [&] { wantEdit = true; dlg.reject(); });
+    QPushButton *redl = bb->addButton("Re-download view", QDialogButtonBox::ActionRole);
+    redl->setToolTip("Online cache only: fetch every tile in the current view again and "
+                     "replace what the cache holds — repairs a polluted or corrupt area.");
+    bool wantRedl = false;
+    connect(redl, &QPushButton::clicked, &dlg, [&] { wantRedl = true; dlg.accept(); });
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     lay->addWidget(bb);
 
     const int rc = dlg.exec();
-    if (wantDownloader) { openTileDownloader(); return; }
+    if (wantEdit) {
+        TileSourcesDialog ed(&m_tiles, this);
+        if (ed.exec() == QDialog::Accepted) {
+            // An edited URL or a fresh API key must reach a live fetcher.
+            if (m_fetch)
+                for (const MapTiles::CacheSource &s : m_tiles.cacheSources())
+                    if (s.file == m_mapFile) { m_fetch->setSource(s); break; }
+            m_tilesShown.clear();
+            if (m_mapMode) scheduleViewportTiles();
+        }
+        showTilesetList();     // back to the provider list, freshly rebuilt
+        return;
+    }
     if (rc != QDialog::Accepted) return;
 
+    if (fetchBox->isChecked() != m_fetchOnline) {
+        m_fetchOnline = fetchBox->isChecked();
+        QSettings().setValue("netmap/fetchMissing", m_fetchOnline);
+        // Newly enabled: forget recorded misses so the next pass requests them.
+        if (m_fetchOnline) { m_tilesShown.clear(); if (m_mapMode) scheduleViewportTiles(); }
+    }
     QListWidgetItem *sel = list->currentItem();
     const QString pick = sel ? sel->data(Qt::UserRole).toString() : QString();
-    if (pick == m_mapPinned) return;
-    m_mapPinned = pick;
-    // Force re-selection of the tileset and a fresh fit at the new zoom range.
-    m_mapZoom = -1;
-    m_mapFile.clear();
-    m_firstFit = true;
-    if (m_mapMode) redraw();
+    if (pick != m_mapPinned) {
+        m_mapPinned = pick;
+        // Force re-selection of the tileset and a fresh fit at the new zoom range.
+        m_mapZoom = -1;
+        m_mapFile.clear();
+        m_firstFit = true;
+        if (m_mapMode) redraw();
+    }
+    // "Re-download view": re-fetch every tile of the visible area of the
+    // pinned online cache and overwrite the stored copies.
+    if (wantRedl && m_tiles.isCacheSource(m_mapPinned.isEmpty() ? m_mapFile : m_mapPinned)) {
+        m_forceFetch = true;
+        m_tilesShown.clear();
+        if (m_mapMode) scheduleViewportTiles();
+    }
 }
 
 // No .mbtiles on this node. Rather than a dead button, say where tiles live and
-// offer to open the existing downloader — et-tile-downloader (Flask, port 5056),
-// the same one et-firstboot and et-predict use. Deliberately NOT reimplementing
-// the download here: the catalog, Cloudflare/SourceForge failover, USB-vs-local
-// destination and symlink seeding all live in that app already.
-void NetMapWindow::offerMapDownload()
-{
-    const QString dir = MapTiles::canonicalDir();
-    QMessageBox box(this);
-    box.setWindowTitle("Offline maps not installed");
-    box.setTextFormat(Qt::RichText);
-    box.setText("<b>No offline map tiles found on this node.</b>");
-    box.setInformativeText(
-        "Mesh25 draws its map from the same <tt>.mbtiles</tt> tilesets as the rest "
-        "of LiaisonOS.<br><br>Expected in:<br><tt>" + dir.toHtmlEscaped() + "</tt>"
-        "<br><br>Get them with the Map Downloader, or on first boot. "
-        "The world tileset is about 505&nbsp;MB.");
-    QPushButton *open = box.addButton("Open Map Downloader", QMessageBox::AcceptRole);
-    box.addButton(QMessageBox::Close);
-    box.exec();
-    if (box.clickedButton() != open) return;
-    openTileDownloader();
-}
-
-// Hand off to et-tile-downloader (Flask, port 5056) — the same app et-firstboot
-// and et-predict use. Started only if nothing is listening already, since
-// et-predict leaves it running idle.
-void NetMapWindow::openTileDownloader()
-{
-    const quint16 port = 5056;
-    QTcpSocket probe;
-    probe.connectToHost(QHostAddress::LocalHost, port);
-    const bool running = probe.waitForConnected(300);
-    probe.abort();
-    if (!running) {
-        QProcess::startDetached("python3", {
-            "/opt/emcomm-tools/bin/et-flask-apps/et-tile-downloader/et-tile-downloader.py",
-            "--no-browser" });
-    }
-    QDesktopServices::openUrl(QUrl(QString("http://127.0.0.1:%1").arg(port)));
-}
-
 // Pan and resize fire continuously; doing SQLite reads + PNG decodes inline
 // stutters the GUI exactly while the operator is dragging. Coalesce into one
 // pass shortly after the view settles.

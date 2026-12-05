@@ -13,6 +13,7 @@
 #include <QByteArray>
 #include <QVariantMap>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QMap>
 #include <QHash>
 #include <QList>
@@ -42,6 +43,7 @@ class QDialog;
 class QTcpSocket;
 class MailWindow;
 class NetMapWindow;
+class RemoteHead;
 
 class MainWindow : public QMainWindow
 {
@@ -116,6 +118,8 @@ private slots:
     void openTrace(const QString &target = QString());   // Network ▸ Traceroute…
     void openNetworkMap();
     void openRoutes();                // learned links + routes (route learning, step 1)
+    void openRemoteAccess();          // Station ▸ Remote access… (phone head server)
+    void openCluster();               // Station ▸ Cluster… (two rigs = one station)
     void openHelp();                  // bilingual usage guide
     void openAbout();                 // bilingual about + ChatterVox credit
     void sendMesh(bool urgent = false);
@@ -270,6 +274,10 @@ private:
     // neighbours at the top, stations reachable *through* them nested under.
     struct Station { QString comment; QString grid; QStringList neighbors; QDateTime lastHeard;
                      bool qrt = false; QDateTime qrtAt; };
+    // Grids learned through the net (engine "grid" events: a neighbour's
+    // beacon report or gossip) for stations whose own beacon we never hear.
+    QHash<QString, QString> m_reportedGrid;        // base call (upper) -> grid
+    QString knownGrid(const QString &call) const;  // own beacon grid, else reported
     QTreeWidget *m_roster = nullptr;
     // DM tabs reached through a relay (Pathfinder / relayed message): replies
     // typed there go through that same relay, until the station is heard
@@ -341,9 +349,30 @@ private:
     QListWidget *m_traceList   = nullptr;
     void traceLine(const QString &text, const QString &color);
 
+    // Remote head server (PLAN-socket-protocol.md phase 1): the Android app /
+    // a bench websocat watches this station over LAN or WAN. Watch-only.
+    RemoteHead  *m_remote = nullptr;
+    QTimer      *m_remoteRoster = nullptr;      // debounce full-roster pushes
+    int          m_clusterBridged = 0;          // frames this instance put on air for the peer
+    QLabel      *m_clusterStatusLbl = nullptr;  // live labels while the dialog is open
+    QLabel      *m_clusterCountLbl  = nullptr;
+    void         refreshClusterLabels();
+    QJsonObject  remoteSnapshot() const;        // everything a head needs on connect
+    QJsonArray   remoteStationsJson() const;    // roster + gossip-only stations
+    void         remoteRosterSoon();            // roster changed → push it (debounced)
+
     NetMapWindow *m_netmap = nullptr;
     class RangeTestWindow *m_range = nullptr;   // Network ▸ Range test…
+    class RawViewWindow *m_rawView = nullptr;   // Network ▸ Raw packets…
+    // How loud each station arrives here (Direwolf modes): Network ▸ Audio levels…
+    class AudioLevels *m_audio = nullptr;
+    class QDialog     *m_audioDlg = nullptr;
+    class QTreeWidget *m_audioTree = nullptr;
+    class QLabel      *m_audioNote = nullptr;
+    void openAudioLevels();
+    void fillAudioLevels();
     class RangeTestWindow *rangeWindow();
+    class RawViewWindow *rawViewWindow();
 
     // Live GPS from gpsd (localhost:2947) → precise beacon position for a
     // mobile station. Falls back to user.json grid when there's no fix.
@@ -353,4 +382,11 @@ private:
     QDateTime   m_gpsFixTime;                 // when we last got a TPV fix
     void        connectGpsd();
     bool        gpsFixFresh() const;          // have a fix < 2 min old
+    // Best position for THIS station: live GPS, else the profile's precise
+    // lat/lon, else the grid-square centre. The map places home with this —
+    // at the online caches' z17+ a grid-square centre is kilometres off.
+    bool        myLatLon(double &lat, double &lon) const;
+    // Precise sources only (GPS or profile lat/lon) — false means "grid only",
+    // and the beacon then carries no field-5 position.
+    bool        myPreciseLatLon(double &lat, double &lon) const;
 };

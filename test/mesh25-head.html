@@ -1,0 +1,149 @@
+<!doctype html>
+<!--
+  mesh25-head.html - phone bench client for the Mesh25 remote-head protocol
+  (PLAN-socket-protocol.md phase 1, watch-only). Open on any phone/browser on
+  the LAN, enter the station's address and token from Station > Remote access.
+  Author : Sylvain Deguire (VA2OPS)
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mesh25 Head</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #14161a; color: #e8e8e8;
+         font: 15px/1.45 system-ui, sans-serif;
+         padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  h1 { font-size: 18px; margin: 4px 0 10px; color: #FFA500; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  input { background: #1e2228; color: #e8e8e8; border: 1px solid #888;
+          padding: 10px; font-size: 16px; flex: 1; min-width: 90px; }
+  input:focus { border-color: #FFA500; outline: none; }
+  #tok { max-width: 140px; text-transform: uppercase; }
+  #port { max-width: 90px; }
+  button { background: #FFA500; color: #14161a; border: none; font-weight: bold;
+           padding: 10px 18px; font-size: 16px; }
+  #status { margin: 6px 0 10px; font-weight: bold; }
+  .ok { color: #4ade80; } .bad { color: #ff6b6b; } .warn { color: #FFA500; }
+  #busy { display: none; background: #4a3200; color: #FFA500; padding: 6px 10px;
+          margin-bottom: 8px; border-left: 3px solid #FFA500; }
+  h2 { font-size: 14px; color: #9aa0a8; margin: 14px 0 6px; text-transform: uppercase; }
+  #roster { display: flex; flex-wrap: wrap; gap: 6px; }
+  .st { background: #1e2228; border: 1px solid #333; padding: 6px 10px; }
+  .st b { color: #4ade80; } .st small { color: #9aa0a8; }
+  .st.rep b { color: #6cb6ff; }
+  #chat { background: #0f1114; border: 1px solid #333; padding: 8px 10px;
+          height: 45vh; overflow-y: auto; }
+  .ln { margin: 3px 0; overflow-wrap: anywhere; }
+  .ln .who { color: #4ade80; font-weight: bold; }
+  .ln.mine .who { color: #FFA500; }
+  .ln.sys { color: #9aa0a8; font-style: italic; }
+  .ln .chan { color: #6cb6ff; font-size: 12px; }
+  .ln .meta { color: #9aa0a8; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Mesh25 — remote head (watch-only bench)</h1>
+<div class="row">
+  <input id="host" placeholder="station IP (e.g. 192.168.18.21)" inputmode="decimal">
+  <input id="port" placeholder="port" value="25250" inputmode="numeric">
+</div>
+<div class="row">
+  <input id="tok" placeholder="token (Station &#9656; Remote access…)" autocapitalize="characters">
+  <button id="go">Connect</button>
+</div>
+<div id="status">Not connected.</div>
+<div id="busy"></div>
+<h2>Stations on air</h2><div id="roster">—</div>
+<h2>Traffic</h2><div id="chat"></div>
+<script>
+"use strict";
+var ws = null;
+var $ = function (id) { return document.getElementById(id); };
+["host", "port", "tok"].forEach(function (k) {
+  try { var v = localStorage.getItem("m25_" + k); if (v) $(k).value = v; } catch (e) {}
+});
+function setStatus(text, cls) { $("status").textContent = text; $("status").className = cls; }
+function line(html, cls) {
+  var d = document.createElement("div");
+  d.className = "ln " + (cls || "");
+  d.innerHTML = html;
+  var c = $("chat");
+  c.appendChild(d);
+  c.scrollTop = c.scrollHeight;
+}
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"]/g, function (ch) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch];
+  });
+}
+function showLine(o) {
+  var meta = o.meta ? ' <span class="meta">' + esc(o.meta) + "</span>" : "";
+  if (o.system)
+    line('<span class="chan">[' + esc(o.chan) + "]</span> " + esc(o.text), "sys");
+  else
+    line('<span class="chan">[' + esc(o.chan) + ']</span> <span class="who">' +
+         esc(o.who) + ":</span> " + esc(o.text) + meta, o.mine ? "mine" : "");
+}
+function showRoster(st) {
+  var r = $("roster");
+  r.innerHTML = "";
+  if (!st || !st.length) { r.textContent = "— nobody heard yet —"; return; }
+  st.forEach(function (o) {
+    var d = document.createElement("div");
+    d.className = "st" + (o.reported ? " rep" : "");
+    d.innerHTML = "<b>" + esc(o.call) + "</b> <small>" + esc(o.grid || "") +
+                  (o.reported ? " · via the net" : "") + (o.qrt ? " · QRT" : "") + "</small>";
+    r.appendChild(d);
+  });
+}
+function showBusy(o) {
+  var b = $("busy");
+  if (o.state && o.state !== "normal") {
+    b.style.display = "block";
+    b.textContent = "Frequency " + o.state +
+                    (o.waiting ? " — " + o.waiting + " line(s) waiting" : "");
+  } else b.style.display = "none";
+}
+$("go").onclick = function () {
+  if (ws) { ws.onclose = null; ws.close(); ws = null; $("go").textContent = "Connect"; setStatus("Not connected.", ""); return; }
+  var host = $("host").value.trim(), port = $("port").value.trim() || "25250",
+      tok = $("tok").value.trim().toUpperCase();
+  if (!host || !tok) { setStatus("Need the station IP and the token.", "bad"); return; }
+  ["host", "port", "tok"].forEach(function (k) {
+    try { localStorage.setItem("m25_" + k, $(k).value); } catch (e) {}
+  });
+  setStatus("Connecting to " + host + ":" + port + "…", "warn");
+  ws = new WebSocket("ws://" + host + ":" + port);
+  ws.onopen = function () {
+    ws.send(JSON.stringify({ t: "hello", role: "head", app: "phone-bench",
+                             ver: "0.1", proto: 1, token: tok }));
+  };
+  ws.onmessage = function (ev) {
+    var o; try { o = JSON.parse(ev.data); } catch (e) { return; }
+    if (o.t === "welcome") {
+      setStatus("Connected to " + o.call + " (" + (o.grid || "?") + "), protocol " + o.proto, "ok");
+      $("go").textContent = "Disconnect";
+    } else if (o.t === "refuse") {
+      setStatus("Refused: " + (o.say || o.why), "bad");
+    } else if (o.t === "snapshot") {
+      showRoster(o.stations);
+      (o.channels || []).forEach(function (ch) {
+        (ch.lines || []).forEach(function (l) { l.chan = ch.display || ch.key; showLine(l); });
+      });
+      line("— live from here —", "sys");
+    } else if (o.t === "line") showLine(o);
+    else if (o.t === "roster") showRoster(o.stations);
+    else if (o.t === "busy") showBusy(o);
+  };
+  ws.onclose = function () {
+    if ($("status").className !== "bad") setStatus("Connection closed.", "warn");
+    $("go").textContent = "Connect"; ws = null;
+  };
+  ws.onerror = function () { setStatus("Cannot reach the station (IP? box checked?).", "bad"); };
+};
+</script>
+</body>
+</html>

@@ -46,6 +46,9 @@ signals:
     void kissState(bool ok, const QString &msg);
     void frameReceived(const QString &source, const QString &dest,
                        const QStringList &path, const QByteArray &info);
+    // Every AX.25 frame on the wire, both directions, for the raw packet
+    // viewer. tx: we sent it. decodedOk: it parsed as an AX.25 UI frame.
+    void rawFrame(bool tx, const QByteArray &ax25, bool decodedOk);
 
 private slots:
     void onReadyRead();

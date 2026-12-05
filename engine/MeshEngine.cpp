@@ -20,6 +20,7 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 #include <QTimeZone>
+#include <QCryptographicHash>
 #include <algorithm>
 #include <cmath>
 
@@ -136,6 +137,13 @@ static const int BEACON_WARMUP_SPREAD = 20000, BEACON_TARGET_DENSITY = 8;
 static const int MAIL_SUBJ_MAX = 60, MAIL_BODY_MAX = 500;
 static const qint64 PARK_ANNOUNCE_MS = 5 * 60 * 1000;
 static const qint64 PUSH_COOLDOWN_MS = 2 * 60 * 1000;   // don't re-push the same item < 2 min
+// Cluster: the same frame bytes go on one band at most once per this window.
+// It exists ONLY to mute immediate echoes (a relayed copy of our own bridge
+// TX, a second cluster's simultaneous copy). It MUST stay well under the
+// recovery cadence (DM retries ~25 s, resend requests ~15-20 s): a 2-minute
+// window once censored every retry of a line whose first crossing was lost —
+// the receiver stayed deaf while the sender tried four times.
+static const qint64 CLUSTER_SEEN_MS = 10 * 1000;
 
 struct PacedState {
     QString dest, payload; bool urgent; qint64 deadline;
@@ -187,6 +195,7 @@ void MeshEngine::start()
 
     loadParked();
     loadSeq();
+    loadStreams();   // the battery-change memory: today's heard numbers return
 
     m_allowMs = ALLOW_MAX;
     m_maxFrame = BUNDLE_MAX_INFO;
@@ -252,6 +261,8 @@ void MeshEngine::rawSend(const QString &dest, const QString &payload)
             if (parseChat(line, h))
                 holdFrame(h.origin + '|' + h.room + '|' + h.day + '|' + QString::number(h.seq), info);
         }
+    // Cluster: what this station says on this band it says on the other too.
+    if (m_clusterOn) clusterShare(myAddr(), dest, payload, info);
 }
 
 void MeshEngine::markOnAir(const QByteArray &info)
@@ -362,14 +373,7 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
     // early beacon every 2 min, after a random pause.
     // Within 2 min of our last beacon the early one is postponed to the end of
     // those 2 min, never dropped (else the station waits a whole interval).
-    if (m_beaconEnabled && m_beaconTimer && !m_lastBeaconNeigh.contains(source.toUpper())) {
-        m_lastBeaconNeigh.insert(source.toUpper());    // once per new station
-        const qint64 holdoff = std::max<qint64>(0, m_lastBeaconTs + 120000 - now());
-        const int delay = (int)holdoff + 5000 + (int)QRandomGenerator::global()->bounded(15000);
-        const int left = m_beaconTimer->remainingTime();
-        if (left < 0 || left > delay + 5000)           // only ever brings the beacon forward
-            scheduleBeacon(delay);
-    }
+    nudgeBeacon(source);
     m_heard.insert(source.toUpper(), now());
     m_lastHeardTs = now();
     m_rxTimes.append(m_lastHeardTs);
@@ -416,6 +420,13 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
         return;
     }
 #endif
+    // Cluster: a frame this band heard crosses to the other band, verbatim.
+    // Heard directly also means NOT a peer-only station any more.
+    if (m_clusterOn) {
+        clusterShare(source, dest, message, info);
+        m_clusterHeard.remove(source.toUpper());
+        scheduleClusterRoster();
+    }
     noteLink(source, myAddr());                  // we heard it: source -> us
     processMessage(source, dest, message, verification, info);
 
@@ -452,15 +463,20 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
         if (isMeAddr(to)) {                                    // an ACK for our DM lines
             for (const QString &n : p.value(3).split(',', Qt::SkipEmptyParts)) {
                 const QString key = acker + '|' + day + '|' + n;
-                if (!m_dmPend.contains(key)) continue;         // already acked / given up
-                DmPend d = m_dmPend.take(key);
-                if (d.timer) { d.timer->stop(); d.timer->deleteLater(); }
-                if (d.hopTimer) { d.hopTimer->stop(); d.hopTimer->deleteLater(); }
-                // Delivered: the way it went works (route health back to good).
-                if (d.via.isEmpty()) noteLink(myAddr(), acker);
-                else { noteLink(myAddr(), d.via); noteLink(d.via, acker); }
-                emitEvent("dm-acked", {{"channel", acker}, {"day", day}, {"seq", n.toInt()},
-                          {"tries", d.tries + 1}, {"via", fromStr}});
+                if (m_dmPend.contains(key)) {
+                    DmPend d = m_dmPend.take(key);
+                    if (d.timer) { d.timer->stop(); d.timer->deleteLater(); }
+                    if (d.hopTimer) { d.hopTimer->stop(); d.hopTimer->deleteLater(); }
+                    // Delivered: the way it went works (route health back to good).
+                    if (d.via.isEmpty()) noteLink(myAddr(), acker);
+                    else { noteLink(myAddr(), d.via); noteLink(d.via, acker); }
+                    emitEvent("dm-acked", {{"channel", acker}, {"day", day}, {"seq", n.toInt()},
+                              {"tries", d.tries + 1}, {"via", fromStr}});
+                } else if (m_dmGaveUp.remove(key)) {
+                    // We'd given up (✗) — the recipient came back and got it.
+                    emitEvent("dm-acked", {{"channel", acker}, {"day", day}, {"seq", n.toInt()},
+                              {"via", fromStr}, {"late", true}});
+                }
             }
         } else if (isMeAddr(toCall) && !to.isEmpty()) {       // we are the relay: pass it on
             pacedAttempt(new PacedState{ to, QString(), false, now() + MAX_DEFER_MS, info });
@@ -764,12 +780,34 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
 
     // --- Beacon ---
     if (baseOf(toCall) == BEACON_ADDR) {
-        QString grid, text = message; QStringList neighbors;
+        QString grid, text = message, precisePos; QStringList neighbors;
         if (message.startsWith(BCN_PREFIX)) {
             const QStringList p = message.mid(BCN_PREFIX.size()).split(SEP);
             grid = p.value(0); text = p.value(1);
             neighbors = p.value(2).split(',', Qt::SkipEmptyParts);
+            // Field 3 (optional): the grids of the stations in field 2, same
+            // order, empty when the sender does not know one. Zip WITHOUT
+            // skipping empties or the alignment breaks.
+            const QStringList nAll   = p.value(2).split(',');
+            const QStringList ngrids = p.value(3).split(',');
+            for (int i = 0; i < nAll.size() && i < ngrids.size(); ++i)
+                learnGrid(nAll.at(i), ngrids.at(i), false);
+            // Field 4 (optional): gossip "CALL:GRID" pairs for stations beyond
+            // the sender's own neighbours — positions cross hop after hop.
+            for (const QString &pair : p.value(4).split(',', Qt::SkipEmptyParts)) {
+                const int k = pair.indexOf(':');
+                if (k > 0) learnGrid(pair.left(k), pair.mid(k + 1), false);
+            }
+            // Field 5 (optional): the sender's precise "lat;lon". Exactly 0;0
+            // is an unset profile or a cold GPS, not a QTH — drop it so the
+            // grid (field 0) places the station instead.
+            precisePos = p.value(5).trimmed();
+            const int ppk = precisePos.indexOf(';');
+            if (ppk > 0 && precisePos.left(ppk).toDouble() == 0.0
+                        && precisePos.mid(ppk + 1).toDouble() == 0.0)
+                precisePos.clear();
         }
+        learnGrid(fromStr, precisePos.isEmpty() ? grid : precisePos, true);
         // Who this station hears: links N -> it (route learning), and the
         // basis for passing room lines on to a station that misses someone.
         HeardList &hl = m_beaconHeard[fromStr.toUpper()];
@@ -1233,6 +1271,16 @@ void MeshEngine::command(const QVariantMap &cmd)
         emitEvent("resend-done", {{"room", room}, {"origin", origin},
                                   {"sent", sent}, {"missing", missing}});
     }
+    else if (type == "cluster") {            // the peer link came up / went down
+        const bool on = cmd.value("on").toBool();
+        if (on != m_clusterOn) {
+            m_clusterOn = on;
+            emitEvent("cluster", {{"on", on}});
+            if (on) clusterRosterOut();      // the peer gets this band at once
+        }
+    }
+    else if (type == "cluster-rx")     { clusterRx(cmd); }
+    else if (type == "cluster-roster") { clusterRosterRx(cmd); }
 #ifdef MESH25_DRILL
     else if (type == "drill-drop") {        // stress scenario: induced chat loss, %
         m_dropPct = qBound(0, cmd.value("percent").toInt(), 90);
@@ -1339,6 +1387,7 @@ void MeshEngine::command(const QVariantMap &cmd)
         if (action == "start") {
             if (cmd.contains("text")) m_beaconText = cmd.value("text").toString();
             if (cmd.contains("grid")) m_beaconGrid = cmd.value("grid").toString();
+            if (cmd.contains("pos"))  m_beaconPos  = cmd.value("pos").toString();
             m_beaconBaseMin = cmd.value("intervalMin").toInt() > 0 ? cmd.value("intervalMin").toInt() : 15;
             m_beaconGpsTime = cmd.value("gpsTime").toBool();
             m_beaconEnabled = true;
@@ -1350,6 +1399,7 @@ void MeshEngine::command(const QVariantMap &cmd)
         } else if (action == "once") {
             if (cmd.contains("text")) m_beaconText = cmd.value("text").toString();
             if (cmd.contains("grid")) m_beaconGrid = cmd.value("grid").toString();
+            if (cmd.contains("pos"))  m_beaconPos  = cmd.value("pos").toString();
             sendBeacon();
         }
     }
@@ -1524,6 +1574,18 @@ int MeshEngine::beaconSlotDelayMs() const
     if (t <= n + 500) t += cycleMs;
     return (int)(t - n);
 }
+void MeshEngine::learnGrid(const QString &call, const QString &grid, bool firstHand)
+{
+    const QString c = call.trimmed().toUpper();
+    const QString g = grid.trimmed();
+    if (c.isEmpty() || g.isEmpty() || c == m_addr) return;
+    KnownGrid &kg = m_gridTable[c];
+    if (kg.firstHand && !firstHand) { return; }      // what we heard ourselves wins
+    if (kg.grid == g) { kg.ts = now(); kg.firstHand = kg.firstHand || firstHand; return; }
+    kg.grid = g; kg.ts = now(); kg.firstHand = firstHand;
+    emitEvent("grid", {{"call", c}, {"grid", g}, {"firstHand", firstHand}});
+}
+
 void MeshEngine::sendBeacon()
 {
     const qint64 n = now();
@@ -1538,10 +1600,65 @@ void MeshEngine::sendBeacon()
     QString comment = m_beaconText.isEmpty() ? "QRV" : m_beaconText;
     comment.replace(QRegularExpression("[\\x00-\\x08\\x0e-\\x1f]"), " ");
     QString grid = m_beaconGrid; grid.remove(QRegularExpression("[\\x00-\\x1f,]"));
-    sendPaced(BEACON_ADDR, BCN_PREFIX + grid + SEP + comment + SEP + neigh.join(","), false);
+    // Field 3: the grid we know for each listed neighbour, same order, empty
+    // when unknown. Old clients read fields 0-2 by index and ignore it; new
+    // clients place a station they only reach through us at its true spot.
+    QStringList ngrids;
+    bool anyGrid = false;
+    for (const QString &nb : neigh) {
+        QString g = m_gridTable.value(nb.toUpper()).grid;
+        g.remove(QRegularExpression("[\\x00-\\x1f,:]"));
+        anyGrid = anyGrid || !g.isEmpty();
+        ngrids << g;
+    }
+    // Field 4: gossip — "CALL:GRID" for stations NOT listed above, so a
+    // position crosses any number of hops, beacon by beacon. At most 6 per
+    // beacon (round-robin through the table), recent entries only: a station
+    // that moves refreshes the net through its own beacons, stale gossip dies.
+    QStringList gossip;
+    {
+        QStringList cands;
+        const qint64 maxAgeMs = 6LL * 3600 * 1000;
+        for (auto it = m_gridTable.constBegin(); it != m_gridTable.constEnd(); ++it)
+            if (!neigh.contains(it.key()) && !it.value().grid.isEmpty()
+                && (n - it.value().ts) <= maxAgeMs)
+                cands << it.key();
+        std::sort(cands.begin(), cands.end());
+        for (int i = 0; i < cands.size() && gossip.size() < 6; ++i) {
+            const QString &c = cands.at((m_gossipCursor + i) % cands.size());
+            QString g = m_gridTable.value(c).grid;
+            g.remove(QRegularExpression("[\\x00-\\x1f,:]"));
+            if (!g.isEmpty()) gossip << c + ":" + g;
+        }
+        if (!cands.isEmpty()) m_gossipCursor = (m_gossipCursor + gossip.size()) % cands.size();
+    }
+    // Field 5: our precise position "lat;lon" (GPS or profile) when we have
+    // one — old clients read the fields they know and ignore the rest.
+    // Trailing empty fields are trimmed so the wire stays as short as before.
+    QString myPos = m_beaconPos;
+    myPos.remove(QRegularExpression("[^0-9.;-]"));
+    QStringList fields{grid, comment, neigh.join(","),
+                       anyGrid ? ngrids.join(",") : QString(),
+                       gossip.join(","), myPos};
+    while (!fields.isEmpty() && fields.last().isEmpty()) fields.removeLast();
+    sendPaced(BEACON_ADDR, BCN_PREFIX + fields.join(SEP), false);
     m_lastBeaconTs = n;
     m_lastBeaconNeigh = QSet<QString>(neigh.begin(), neigh.end());
     emitEvent("beacon-sent", {{"text", comment}, {"grid", grid}, {"neighbors", neigh}});
+}
+void MeshEngine::nudgeBeacon(const QString &call)
+{
+    // At most one early beacon every 2 min, after a random pause; within 2 min
+    // of our last beacon the early one is postponed to the end of those 2 min,
+    // never dropped (else the station waits a whole interval).
+    if (!m_beaconEnabled || !m_beaconTimer || m_lastBeaconNeigh.contains(call.toUpper()))
+        return;
+    m_lastBeaconNeigh.insert(call.toUpper());          // once per new station
+    const qint64 holdoff = std::max<qint64>(0, m_lastBeaconTs + 120000 - now());
+    const int delay = (int)holdoff + 5000 + (int)QRandomGenerator::global()->bounded(15000);
+    const int left = m_beaconTimer->remainingTime();
+    if (left < 0 || left > delay + 5000)               // only ever brings the beacon forward
+        scheduleBeacon(delay);
 }
 void MeshEngine::scheduleBeacon(int delayMs)
 {
@@ -1557,6 +1674,262 @@ void MeshEngine::scheduleBeacon(int delayMs)
     m_beaconTimer->start(delayMs);
 }
 void MeshEngine::startBeaconIfQueued() { /* beacons are (re)armed by the GUI via command() */ }
+
+// ---- cluster (PLAN-cluster.md): two rigs, two bands, ONE station ------------
+// The bridge reuses the relay machinery: frames cross byte-identical (the
+// signature stays valid, the author stays inside the signed text) and go on
+// air through the same paced path as a room relay — the TX budget and the
+// stand-down rules apply to the bridge like to any relay.
+
+bool MeshEngine::clusterBridgeable(const QString &message)
+{
+    // Pass 1: chat (rooms + DMs), DM ACKs, resend requests, sign-offs.
+    // Beacons NEVER cross as frames — the roster merge carries the other
+    // band's stations. Mesh envelopes, mail and keys wait for pass 2b: their
+    // own relay rules (TTL, forward timers) deserve bench observation first.
+    return message.startsWith(CHAT_PREFIX) || message.startsWith(DACK_PREFIX)
+        || message.startsWith(RREQ_PREFIX) || message.startsWith(QRT_PREFIX);
+}
+
+bool MeshEngine::clusterSeenRecently(const QByteArray &info, bool stamp)
+{
+    const QByteArray h = QCryptographicHash::hash(info, QCryptographicHash::Sha1);
+    const qint64 n = now();
+    for (auto it = m_clusterSeen.begin(); it != m_clusterSeen.end(); )
+        if (n - it.value() > CLUSTER_SEEN_MS) it = m_clusterSeen.erase(it); else ++it;
+    const bool seen = m_clusterSeen.contains(h);
+    // A muted duplicate must NOT refresh the stamp: refreshed stamps slide,
+    // and under 25 s DM retries a sliding stamp never expires — the line was
+    // censored forever while the sender kept trying. Stamp only what passes.
+    if (stamp && !seen) m_clusterSeen.insert(h, n);
+    return seen;
+}
+
+void MeshEngine::clusterShare(const QString &source, const QString &dest,
+                              const QString &message, const QByteArray &info)
+{
+    if (!m_clusterOn || !clusterBridgeable(message)) return;
+    // Our own bridge TX coming back off someone's relay, or bytes the peer
+    // just gave us: already carried, stays on this side.
+    if (clusterSeenRecently(info, false)) return;
+    // Our own DM ACK for a station on THIS band: the other band gains nothing.
+    if (message.startsWith(DACK_PREFIX)) {
+        const QString to = message.mid(DACK_PREFIX.size()).split(SEP).value(0).toUpper();
+        if (!to.isEmpty() && m_heard.contains(to) && !m_clusterHeard.contains(to)
+            && !isMeAddr(to))
+            return;
+    }
+    emitEvent("cluster-heard", {{"src", source}, {"dest", dest}, {"info", info}});
+}
+
+void MeshEngine::clusterRx(const QVariantMap &d)
+{
+    if (!m_clusterOn) return;
+    const QString src  = d.value("src").toString().toUpper();
+    const QString dest = d.value("dest").toString().toUpper();
+    // Over the GUI/JSON path the frame travels as base64 TEXT — and QVariant
+    // happily turns a string into its utf-8 bytes, so the type must be
+    // checked, not the emptiness (that mistake ate every bridged frame once).
+    const QVariant iv = d.value("info");
+    const QByteArray info = (iv.typeId() == QMetaType::QByteArray)
+                                ? iv.toByteArray()
+                                : QByteArray::fromBase64(iv.toString().toLatin1());
+    if (src.isEmpty() || dest.isEmpty() || info.isEmpty()) return;
+    if (clusterSeenRecently(info, true)) return;    // this band already carried it
+
+    QString message;
+    QString verification = "NotSigned";
+    try {
+        auto pkt = mesh25::Packet::disassemble(
+            std::vector<uint8_t>(info.begin(), info.end()));
+        message = QString::fromStdString(pkt.message);
+        QString signer = src;
+        ChatHdr hdr;
+        if (message.startsWith(CHAT_PREFIX) && parseChat(message, hdr)) signer = hdr.origin;
+        if (!pkt.signature.empty()) {
+            const QString srcBase = baseOf(signer);
+            const auto ver = m_ks ? m_ks->verify(srcBase.toStdString(), pkt.message, pkt.signature)
+                                  : Keystore::Verification::KeyNotFound;
+            verification = verName(ver);
+            if (ver == Keystore::Verification::Valid && m_ks && !m_ks->isVerified(srcBase.toStdString()))
+                verification = "Seen";
+        }
+    } catch (...) { return; }
+    if (!clusterBridgeable(message)) return;
+
+    // BRIDGE MODE: learn and hold, never auto-answer — the instance that heard
+    // the frame off-air owns the ACKs and the recovery requests.
+    if (src != m_addr) {
+        m_heard.insert(src, now());
+        if (!m_clusterHeard.contains(src)) { m_clusterHeard.insert(src); scheduleClusterRoster(); }
+    }
+    QString txDest = dest;
+    bool suppressTx = isMeAddr(dest);        // addressed to the station: it has it
+    QString heardKey;
+
+    if (message.startsWith(CHAT_PREFIX)) {
+        bool first = true;
+        for (const QString &line : message.split(LINE_SEP)) {
+            ChatHdr h;
+            if (!parseChat(line, h)) continue;
+            if (first) {
+                first = false;
+                heardKey = h.origin + '|' + h.room + '|' + h.day + '|' + QString::number(h.seq);
+                // A DM handed to the station as RELAY: pass it on over here —
+                // the target may live on this band (mirror of processMessage).
+                if (isMeAddr(dest) && !isMeAddr(h.room) && h.origin != m_addr) {
+                    txDest = h.room;
+                    suppressTx = false;
+                }
+            }
+            holdFrame(h.origin + '|' + h.room + '|' + h.day + '|' + QString::number(h.seq), info);
+            if (h.origin == m_addr) {
+                // Our own line, typed on the other instance: keep this side's
+                // counter past it so the one station never reuses a number...
+                if (h.day == m_seqDay && m_seq.value(h.room.toUpper()) < h.seq) {
+                    m_seq.insert(h.room.toUpper(), h.seq);
+                    saveSeq();
+                }
+                // ...and SHOW it here: one station, one conversation — what
+                // the operator types on either window appears on both. No qid
+                // (nothing queued here) and no ack flag (the typing side owns
+                // the DM delivery), so the GUI just renders the line as ours.
+                const bool dmLine = !(h.room.toUpper() == "CQ"
+                                      || m_joined.contains(h.room.toUpper()));
+                emitEvent("tx", {{"to", h.room}, {"channel", h.room},
+                          {"kind", dmLine ? "dm" : "room"}, {"message", h.text},
+                          {"seq", h.seq}, {"day", h.day}, {"via", QString()},
+                          {"ack", false}, {"bridge", true}});
+                continue;
+            }
+            const bool dm = isMeAddr(h.room);
+            Stream &s = m_streams[h.origin + '|' + h.room + '|' + h.day];
+            // "late" exactly as handleChat decides it, computed BEFORE the
+            // baseline/highest move: a bridged line that fills a hole (or
+            // arrives below our baseline) must slot into its numbered place,
+            // not land at the bottom — a recovered #5 after a restart is late,
+            // not new. (The bug that put recovered lines out of order.)
+            bool late = false;
+            if (s.baseline == 0) {
+                s.origin = h.origin; s.room = h.room; s.day = h.day;
+                s.kind = dm ? "dm" : "room";
+                s.channel = dm ? baseOf(h.origin) : h.room;
+                s.baseline = s.highest = h.seq;
+            } else if (s.got.contains(h.seq)) {
+                continue;                        // this side already has it
+            } else if (h.seq < s.baseline) {
+                late = true;                     // from before we first listened
+            } else if (h.seq <= s.highest) {
+                late = true;                     // fills a hole between numbers we have
+            }
+            if (h.seq > s.highest) s.highest = h.seq;
+            if (h.seq < s.baseline) s.baseline = h.seq;
+            s.got.insert(h.seq);
+            s.missing.remove(h.seq);
+            s.since.remove(h.seq);
+            if (dm || m_joined.contains(h.room))
+                emitEvent("rx", {{"from", h.origin}, {"to", dest}, {"channel", s.channel},
+                          {"kind", s.kind}, {"message", h.text}, {"verification", verification},
+                          {"seq", h.seq}, {"day", h.day}, {"late", late},
+                          {"via", src == h.origin ? QString() : src}, {"sent", h.sentMs},
+                          {"bridge", true}});
+        }
+        scheduleStreamSave();
+    }
+    else if (message.startsWith(DACK_PREFIX)) {
+        const QStringList p = message.mid(DACK_PREFIX.size()).split(SEP);
+        const QString to = p.value(0).toUpper(), acker = p.value(1).toUpper(), day = p.value(2);
+        if (isMeAddr(to)) {                      // an ACK for lines typed on this instance
+            for (const QString &nn : p.value(3).split(',', Qt::SkipEmptyParts)) {
+                const QString key = acker + '|' + day + '|' + nn;
+                if (m_dmPend.contains(key)) {
+                    DmPend dp = m_dmPend.take(key);
+                    if (dp.timer) { dp.timer->stop(); dp.timer->deleteLater(); }
+                    if (dp.hopTimer) { dp.hopTimer->stop(); dp.hopTimer->deleteLater(); }
+                    emitEvent("dm-acked", {{"channel", acker}, {"day", day}, {"seq", nn.toInt()},
+                              {"tries", dp.tries + 1}, {"via", src}, {"bridge", true}});
+                } else if (m_dmGaveUp.remove(key)) {   // a LATE ACK crossing the bridge
+                    emitEvent("dm-acked", {{"channel", acker}, {"day", day}, {"seq", nn.toInt()},
+                              {"via", src}, {"late", true}, {"bridge", true}});
+                }
+            }
+            suppressTx = true;
+        } else if (isMeAddr(dest) && !to.isEmpty()) {
+            txDest = to;                         // the station is the named relay: forward here
+            suppressTx = false;
+        }
+    }
+    else if (message.startsWith(QRT_PREFIX)) {
+        handleQrt(src, message.mid(QRT_PREFIX.size()));
+    }
+    // A resend request addressed to the station stays local: the off-air side
+    // answers from its held copies (so does this side, for ITS band's askers).
+    else if (message.startsWith(RREQ_PREFIX) && isMeAddr(dest)) {
+        suppressTx = true;
+    }
+
+    if (suppressTx) return;
+    PacedState *st = new PacedState{ txDest, QString(), false, now() + MAX_DEFER_MS, info };
+    st->heardKey = heardKey;                 // a copy heard on this band first stands us down
+    st->askedAt = now();
+    emitEvent("cluster-bridged", {{"src", src}, {"dest", txDest}, {"bytes", info.size()}});
+    pacedAttempt(st);
+}
+
+void MeshEngine::clusterRosterRx(const QVariantMap &d)
+{
+    if (!m_clusterOn) return;
+    const qint64 n = now();
+    QVariantList forGui;
+    for (const QVariant &v : d.value("stations").toList()) {
+        const QVariantMap m = v.toMap();
+        const QString call = m.value("call").toString().toUpper();
+        if (call.isEmpty() || call == m_addr) continue;
+        const qint64 ts = n - qMin<qint64>(m.value("age").toLongLong(), HEARD_WINDOW_S) * 1000;
+        const bool fresh = !m_heard.contains(call);  // first time we learn this station at all
+        if (ts > m_heard.value(call, 0)) {
+            m_heard.insert(call, ts);            // the station hears it (other antenna)
+            m_clusterHeard.insert(call);         // ...but it never crosses back out
+        }
+        // New to us from the peer: bring our beacon forward so THIS band's
+        // stations see the other band's station in seconds, not a beacon
+        // interval later (the two-interval stack that made it "take forever").
+        if (fresh) nudgeBeacon(call);
+        const QString grid = m.value("grid").toString();
+        if (!grid.isEmpty()) learnGrid(call, grid, false);   // map + gossip, existing path
+        forGui << QVariantMap{{"call", call}, {"grid", grid}, {"age", m.value("age")}};
+    }
+    if (!forGui.isEmpty())
+        emitEvent("cluster-roster", {{"stations", forGui}});
+}
+
+void MeshEngine::scheduleClusterRoster()
+{
+    if (!m_clusterOn) return;
+    if (!m_clusterRosterTimer) {
+        m_clusterRosterTimer = new QTimer(this);
+        m_clusterRosterTimer->setSingleShot(true);
+        connect(m_clusterRosterTimer, &QTimer::timeout, this, [this]{ clusterRosterOut(); });
+    }
+    if (!m_clusterRosterTimer->isActive()) m_clusterRosterTimer->start(2000);
+}
+
+void MeshEngine::clusterRosterOut()
+{
+    if (!m_clusterOn) return;
+    const qint64 n = now();
+    QVariantList sts;
+    for (auto it = m_heard.constBegin(); it != m_heard.constEnd(); ++it) {
+        // Only stations THIS band hears cross — peer-fed entries never bounce
+        // back (that ping-pong would keep ghosts fresh forever).
+        if (it.key() == m_addr || m_clusterHeard.contains(it.key())) continue;
+        if (n - it.value() > (qint64)HEARD_WINDOW_S * 1000) continue;
+        sts << QVariantMap{{"call", it.key()},
+                           {"grid", m_gridTable.value(baseOf(it.key())).grid},
+                           {"age", (qlonglong)((n - it.value()) / 1000)}};
+    }
+    emitEvent("cluster-roster-out", {{"stations", sts}});
+}
 
 // ---- parking persistence ---------------------------------------------------
 static QString parkFilePath(const QString &call)
@@ -1694,6 +2067,77 @@ void MeshEngine::saveSeq() const
         f.write(QString("%1=%2\n").arg(it.key()).arg(it.value()).toUtf8());
 }
 
+// ---- receive-stream persistence (the battery-change memory) ------------------
+// What this station HEARD, per author/room/UTC-day: baseline, highest and the
+// numbers it has. Reloaded on start, so a hole that spans a restart is still a
+// hole — detected, asked for, and filled from whoever holds the frames (on a
+// cluster band, the cluster itself). Yesterday's state dies with the day.
+static QString streamsFilePath(const QString &call)
+{
+    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    return dir + "/streams-" + call + ".txt";
+}
+
+void MeshEngine::saveStreams() const
+{
+    QDir().mkpath(QFileInfo(streamsFilePath(m_addr)).absolutePath());
+    QFile f(streamsFilePath(m_addr));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return;
+    const QString today = todayUtc();
+    for (auto it = m_streams.cbegin(); it != m_streams.cend(); ++it) {
+        const Stream &s = it.value();
+        if (s.day != today || s.baseline == 0) continue;
+        QList<int> got(s.got.cbegin(), s.got.cend());
+        std::sort(got.begin(), got.end());
+        QStringList nums;
+        for (int v : got) nums << QString::number(v);
+        f.write((QStringList{ s.origin, s.room, s.day, s.channel, s.kind,
+                              QString::number(s.baseline), QString::number(s.highest),
+                              nums.join(',') }.join('|') + "\n").toUtf8());
+    }
+}
+
+void MeshEngine::loadStreams()
+{
+    QFile f(streamsFilePath(m_addr));
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+    const QString today = todayUtc();
+    int armed = 0;
+    while (!f.atEnd()) {
+        const QStringList p = QString::fromUtf8(f.readLine()).trimmed().split('|');
+        if (p.size() < 8 || p[2] != today) continue;
+        const QString skey = p[0] + '|' + p[1] + '|' + p[2];
+        Stream &s = m_streams[skey];
+        if (s.baseline != 0) continue;             // live state wins over the file
+        s.origin = p[0]; s.room = p[1]; s.day = p[2];
+        s.channel = p[3]; s.kind = p[4];
+        s.baseline = p[5].toInt(); s.highest = p[6].toInt();
+        for (const QString &n : p[7].split(',', Qt::SkipEmptyParts))
+            s.got.insert(n.toInt());
+        // The holes come back as holes — including the ones the outage made.
+        int holes = 0;
+        for (int v = s.baseline + 1; v < s.highest && holes < 50; ++v)
+            if (!s.got.contains(v)) {
+                s.missing.insert(v, 0);
+                s.since.insert(v, now());
+                ++holes;
+            }
+        if (holes)                                  // ask, staggered per stream
+            armRequest(skey, scaled(rnd(REQ_RETRY_MIN, REQ_RETRY_MAX)) + (++armed) * 2000);
+    }
+}
+
+void MeshEngine::scheduleStreamSave()
+{
+    if (!m_streamSaveTimer) {
+        m_streamSaveTimer = new QTimer(this);
+        m_streamSaveTimer->setSingleShot(true);
+        m_streamSaveTimer->setInterval(3000);
+        connect(m_streamSaveTimer, &QTimer::timeout, this, [this]{ saveStreams(); });
+    }
+    if (!m_streamSaveTimer->isActive()) m_streamSaveTimer->start();
+}
+
 // ---- room relay for a hidden station ----------------------------------------
 
 bool MeshEngine::needsRoomRelay(const QString &originIn) const
@@ -1817,6 +2261,12 @@ void MeshEngine::dmTimeout(const QString &key)
         if (d.via.isEmpty())  noteLinkFail(myAddr(), d.room, "DM not delivered");
         else if (d.hopSeen)   noteLinkFail(d.via, d.room, "DM not delivered past the relay");
         else                  noteLinkFail(myAddr(), d.via, "DM not delivered to the relay");
+        // Remember it (pruned by age): a late ACK can still turn ✗ into
+        // delivered when the recipient comes back and gets the line.
+        const qint64 tn = now();
+        for (auto it = m_dmGaveUp.begin(); it != m_dmGaveUp.end(); )
+            if (tn - it.value() > DM_GAVEUP_KEEP_MS) it = m_dmGaveUp.erase(it); else ++it;
+        m_dmGaveUp.insert(key, tn);
         emitEvent("dm-failed", {{"channel", d.room}, {"day", d.day}, {"seq", d.seq},
                   {"tries", d.tries + 1}, {"via", d.via}, {"hopSeen", d.hopSeen}});
         return;
@@ -1945,6 +2395,7 @@ void MeshEngine::handleChat(const QString &fromStr, const QString &toCall, const
     st.since.remove(h.seq);
     if (st.missing.isEmpty() && st.timer) st.timer->stop();
     holdFrame(mkey, info);
+    scheduleStreamSave();
 
     const QString via = (baseOf(fromStr) == baseOf(h.origin) && ssidOf(fromStr) == ssidOf(h.origin))
                         ? QString() : fromStr;
@@ -1961,6 +2412,7 @@ void MeshEngine::noteMissing(const QString &skey, int seq, int beforeSeq, bool u
     it->missing.insert(seq, 0);
     it->since.insert(seq, now());
     m_holes.append(now());
+    scheduleStreamSave();
     emitEvent("chat-gap", {{"from", it->origin}, {"channel", it->channel}, {"kind", it->kind},
               {"seq", seq}, {"day", it->day}, {"before", beforeSeq}});
     it = m_streams.find(skey);
@@ -2051,7 +2503,11 @@ void MeshEngine::sendRequest(const QString &skey)
 void MeshEngine::handleRequest(const QString &fromStr, const QString &toCall, const QString &body)
 {
     Q_UNUSED(fromStr);
-    if (!isMeAddr(toCall) && !m_joined.contains(baseOf(toCall))) return;
+    // A cluster carries rooms (and DMs) it is no member of — a private room's
+    // lines crossed the bridge and their copies live HERE, on the asker's own
+    // band. So with the cluster on, every request is looked at: it answers
+    // only what m_held actually contains, nothing else changes.
+    if (!isMeAddr(toCall) && !m_joined.contains(baseOf(toCall)) && !m_clusterOn) return;
     const QStringList entries = body.split(';', Qt::SkipEmptyParts);
     for (int i = 0; i < entries.size() && i < REQ_MAX_ENTRIES; ++i)
         handleRequestEntry(toCall, entries[i]);

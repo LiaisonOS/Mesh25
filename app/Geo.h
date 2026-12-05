@@ -54,6 +54,34 @@ inline QString latLonToGrid(double lat, double lon)
     return g;
 }
 
+// A "position string" on the wire is either a Maidenhead grid or a precise
+// "lat;lon" pair (SEMICOLON — the beacon's list fields are comma-joined, so a
+// comma can never appear inside a value). 5 decimals ≈ 1 m.
+inline QString posString(double lat, double lon)
+{
+    return QString("%1;%2").arg(lat, 0, 'f', 5).arg(lon, 0, 'f', 5);
+}
+
+// Decode a position string: "lat;lon" when precise, else a grid (cell centre).
+inline bool posToLatLon(const QString &pos, double &lat, double &lon)
+{
+    const int k = pos.indexOf(';');
+    if (k > 0) {
+        bool okLa = false, okLo = false;
+        const double la = pos.left(k).toDouble(&okLa);
+        const double lo = pos.mid(k + 1).toDouble(&okLo);
+        if (okLa && okLo && std::abs(la) <= 90.0 && std::abs(lo) <= 180.0) {
+            // Exactly 0;0 is an unset profile or a cold GPS, not a QTH in the
+            // Gulf of Guinea — refuse it so the caller falls back to the grid.
+            if (la == 0.0 && lo == 0.0) return false;
+            lat = la; lon = lo;
+            return true;
+        }
+        return false;
+    }
+    return gridToLatLon(pos, lat, lon);
+}
+
 inline double distanceKm(double lat1, double lon1, double lat2, double lon2)
 {
     const double R = 6371.0, d2r = M_PI / 180.0;

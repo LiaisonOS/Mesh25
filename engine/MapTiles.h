@@ -1,11 +1,11 @@
 //
 // Author  : Sylvain Deguire (VA2OPS)
 // Date    : November 2026
-// Purpose : Mesh25 OFFLINE basemap — reads raster .mbtiles tilesets (the same
-//           LiaisonOS/et-logger tiles) DIRECTLY via Qt's SQLite driver. No
-//           mbtileserver, no QtWebEngine, no internet. Standard mbtiles:
-//           metadata(name,value) + tiles(zoom_level,tile_column,tile_row,PNG),
-//           TMS row numbering (flipped y).
+// Purpose : Mesh25 basemap — the shared LiaisonOS online-tile caches: one
+//           SQLite file per provider (tiles(z,x,y,data,...), slippy XYZ),
+//           grown on demand while online, shared with YAAC (LiaisonSAR).
+//           Mesh25 no longer reads the country/continent .mbtiles sets —
+//           those stay with the other LiaisonOS apps.
 //
 
 #pragma once
@@ -19,62 +19,60 @@
 class MapTiles
 {
 public:
-    MapTiles();                                  // discover tilesets
-    bool available() const { return !m_sets.isEmpty(); }
-    // Directory the tilesets were found in ("" if none) — the canonical
-    // et-firstboot / et-tile-downloader location when it exists.
-    QString dir() const { return m_dir; }
-    // Where the downloaders put tiles; shown to the operator when none exist.
-    static QString canonicalDir();
+    MapTiles();                  // migrate the legacy dir once, discover providers
 
-    // One entry of the shared catalog (/opt/emcomm-tools/conf/tiles.json) —
-    // the SAME list et-firstboot and et-tile-downloader show, so labels and
-    // sizes match across the apps.
-    struct CatalogEntry {
-        QString filename;     // tt-world-zoom0to7.mbtiles
-        QString label;        // "World (zoom 0-7)"
-        QString size;         // "505 MB"
-        bool    mandatory = false;
-        bool    installed = false;   // present AND openable on this node
+    // The shared cache directory: ~/.local/share/liaisonos/mapcache. The
+    // legacy ~/YAAC/mapcache is moved here on first run, a symlink left
+    // behind so older software keeps working.
+    static QString cacheDir();
+
+    bool available() const { return !m_cache.isEmpty(); }
+
+    // One online tile provider and its cache file. Sources come from
+    // ~/.config/liaisonos/tile-sources.json, else the legacy
+    // ~/.YAAC/tile-sources.json (API keys!), else built-in defaults.
+    struct CacheSource {
+        QString name;         // "OpenTopoMap"
+        QString file;         // absolute .db path (the pin/draw key)
+        QString urlTemplate;  // for the on-demand fetcher ({z}/{x}/{y}/{api_key})
+        QString apiKey;       // some providers need one; empty otherwise
+        QString attribution;  // shown on the map when this source draws
+        int     minZ = 1, maxZ = 19;
+        bool    enabled = true;  // disabled sources are kept for the editor
     };
-    // Catalog merged with what is actually installed here. Entries found on
-    // the node but absent from the catalog are appended (operator-supplied).
-    QList<CatalogEntry> catalog() const;
-
-    // Installed tilesets, in discovery order: absolute file paths.
-    QStringList files() const;
-    // Human label for an installed file (catalog label, else the bare name).
+    // Every known source, disabled ones included (the editor needs them);
+    // pickers filter on .enabled.
+    QList<CacheSource> cacheSources() const { return m_cache; }
+    // Write the shared config (~/.config/liaisonos/tile-sources.json) in the
+    // same shape the YAAC plugin reads/writes, then re-discover.
+    bool saveSources(const QList<CacheSource> &sources);
+    void reload();
+    bool isCacheSource(const QString &file) const;
+    QString attributionFor(const QString &file) const;
     QString labelFor(const QString &file) const;
+    // What to draw when the operator pinned nothing: OpenStreetMap.
+    QString defaultFile() const;
+    // Tile pixel size (probed from any stored tile, 256 by default).
+    int tileSize(const QString &file) const;
 
-    // A render plan: which tileset, which zoom, and the XYZ tile range covering
-    // the requested lat/lon bounding box.
-    struct Plan {
-        bool    ok = false;
-        QString file;
-        int     z = 0;
-        int     xMin = 0, xMax = 0, yMin = 0, yMax = 0;
-    };
-    Plan planFor(double minLat, double minLon, double maxLat, double maxLon,
-                 int maxTilesPerSide = 8) const;
-
-    // One tile as a QImage (XYZ scheme; handles the mbtiles TMS flip).
+    // One tile as a QImage (slippy XYZ), null when the cache has no such tile.
     QImage tile(const QString &file, int z, int x, int y) const;
 
-    // Min/max zoom available for a tileset (from its metadata). false if unknown.
+    // Zoom range of a provider. false if the file is unknown.
     bool zoomRange(const QString &file, int &minZ, int &maxZ) const;
+    // Zoom levels this cache actually holds tiles for (ascending; empty when
+    // the cache is empty) — lets the map open on imagery that exists.
+    QList<int> cachedZooms(const QString &file) const;
 
     // Web-mercator: fractional tile coordinate at a zoom level.
     static double lonToTileX(double lon, int z);
     static double latToTileY(double lat, int z);
 
 private:
-    struct TileSet {
-        QString file;
-        int     minZ = 0, maxZ = 0;
-        double  minLon = -180, minLat = -85, maxLon = 180, maxLat = 85;
-    };
-    QList<TileSet>                m_sets;
-    QString                       m_dir;      // directory the tilesets came from
-    mutable QHash<QString, QString> m_conn;   // file → open QSqlDatabase connection name
+    QList<CacheSource>              m_cache;
+    mutable QHash<QString, int>     m_cacheTs;  // cache db → probed tile size
+    mutable QHash<QString, QString> m_conn;     // file → open connection name
     QString openConn(const QString &file) const;
+    void migrateLegacy();
+    void discoverCaches();
 };

@@ -341,7 +341,9 @@ void KissTnc::onReadyRead()
     m_decoder.feed(toVec(chunk), frames);
     for (const auto &f : frames) {
         mesh25::Ax25Frame af;
-        if (!mesh25::ax25DecodeUi(f, af)) continue;
+        const bool decodedOk = mesh25::ax25DecodeUi(f, af);
+        emit rawFrame(false, toQB(f), decodedOk);
+        if (!decodedOk) continue;
         QStringList path;
         for (const auto &p : af.path) path << QString::fromStdString(p);
         emit frameReceived(QString::fromStdString(af.source),
@@ -357,6 +359,7 @@ bool KissTnc::send(const QString &source, const QString &dest, const QByteArray 
     std::vector<std::string> p;
     for (const QString &h : path) p.push_back(h.toStdString());
     auto ax25 = mesh25::ax25EncodeUi(source.toStdString(), dest.toStdString(), p, toVec(info));
+    emit rawFrame(true, toQB(ax25), true);
     const QByteArray wire = toQB(mesh25::kissWrap(ax25));
     if (m_probing) { m_heldTx.append(wire); return true; }   // goes out once the check passes
     writeBytes(wire);

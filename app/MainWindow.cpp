@@ -12,6 +12,8 @@
 #include "MailWindow.h"
 #include "NetMapWindow.h"
 #include "RangeTestWindow.h"
+#include "RawViewWindow.h"
+#include "AudioLevels.h"
 #include "Geo.h"
 #include "MeshEngine.h"
 #ifdef MESH25_DRILL
@@ -20,6 +22,9 @@
 #include "KissTnc.h"
 #include "Keystore.h"
 #include "Crypto.h"
+#include "RemoteHead.h"
+#include <QSpinBox>
+#include <QCheckBox>
 
 #include <QCoreApplication>
 #include <QBrush>
@@ -227,6 +232,7 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     m_split->setStretchFactor(0, 0);
     m_split->setStretchFactor(1, 1);
     m_split->setSizes(QList<int>{180, 500});
+    m_split->setCollapsible(1, false);     // the chat pane must never collapse to 0
     root->addWidget(m_split, 1);
 
     QHBoxLayout *row = new QHBoxLayout();
@@ -278,6 +284,46 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     connectGpsd();   // live position for beacons/distance (falls back to user.json grid)
     updateGpsLabel();   // show initial position source (manual grid until a fix)
 
+    // Remote head server (phase 1, watch-only). Created before the backend so
+    // no event can slip past it; it listens only if the operator turned it on.
+    m_remote = new RemoteHead(this);
+    m_remote->setSnapshotProvider([this]() { return remoteSnapshot(); });
+    m_remoteRoster = new QTimer(this);
+    m_remoteRoster->setSingleShot(true);
+    m_remoteRoster->setInterval(400);     // beacons arrive in bursts: one push
+    connect(m_remoteRoster, &QTimer::timeout, this, [this]() {
+        m_remote->broadcast("roster", QJsonObject{ { "stations", remoteStationsJson() } });
+    });
+    {
+        QSettings s;
+        if (s.value("remote/enabled", false).toBool())
+            m_remote->start(quint16(s.value("remote/port", RemoteHead::kDefaultPort).toUInt()));
+    }
+    // Cluster (PLAN-cluster.md): the engine bridges only while a peer link is
+    // up, on either side — the accepting side needs no configuration at all.
+    connect(m_remote, &RemoteHead::peersChanged, this, [this]() {
+        engineCommand(QJsonObject{ { "type", "cluster" }, { "on", m_remote->peerLinkUp() } });
+        refreshClusterLabels();
+    });
+    connect(m_remote, &RemoteHead::peerMessage, this, [this](const QJsonObject &o) {
+        const QString t = o.value("t").toString();
+        if (t == "heard")
+            engineCommand(QJsonObject{ { "type", "cluster-rx" },
+                                       { "src", o.value("src") }, { "dest", o.value("dest") },
+                                       { "info", o.value("info") } });   // base64, engine decodes
+        else if (t == "roster")
+            engineCommand(QJsonObject{ { "type", "cluster-roster" },
+                                       { "stations", o.value("stations") } });
+    });
+    {
+        QSettings s;
+        if (s.value("cluster/enabled", false).toBool()
+            && !s.value("cluster/host").toString().isEmpty())
+            m_remote->connectPeer(s.value("cluster/host").toString(),
+                                  quint16(s.value("cluster/port", RemoteHead::kDefaultPort).toUInt()),
+                                  s.value("cluster/token").toString());
+    }
+
     initBackend();   // keystore + KISS TNC + in-process MeshEngine
 }
 
@@ -291,6 +337,10 @@ void MainWindow::setupMenu()
     QMenu *station = menuBar()->addMenu("&Station");
     connect(station->addAction("SSID (this station)…"), &QAction::triggered,
             this, &MainWindow::setStationSsid);
+    connect(station->addAction("📱 Remote access (phone / head)…"), &QAction::triggered,
+            this, &MainWindow::openRemoteAccess);
+    connect(station->addAction("📡 Cluster (two rigs, one station)…"), &QAction::triggered,
+            this, &MainWindow::openCluster);
 
     QMenu *view = menuBar()->addMenu("&View");
 
@@ -373,8 +423,16 @@ void MainWindow::setupMenu()
     QAction *tr = net->addAction("Traceroute…");
     tr->setShortcut(QKeySequence("Ctrl+T"));
     connect(tr, &QAction::triggered, this, [this]() { openTrace(); });
+    connect(net->addAction("Audio levels… (how loud stations arrive)"), &QAction::triggered,
+            this, &MainWindow::openAudioLevels);
     connect(net->addAction("Range test…"), &QAction::triggered, this, [this]() {
         RangeTestWindow *w = rangeWindow();
+        w->show(); w->raise(); w->activateWindow();
+    });
+    QAction *raw = net->addAction("Raw packets… (every frame on the air)");
+    raw->setShortcut(QKeySequence("Ctrl+R"));
+    connect(raw, &QAction::triggered, this, [this]() {
+        RawViewWindow *w = rawViewWindow();
         w->show(); w->raise(); w->activateWindow();
     });
     QAction *mesh = net->addAction("Send a message…");
@@ -562,6 +620,34 @@ QString MainWindow::myGrid() const
     return QString();
 }
 
+bool MainWindow::myPreciseLatLon(double &lat, double &lon) const
+{
+    if (gpsFixFresh()) {
+        lat = m_gpsLat; lon = m_gpsLon;
+        return lat != 0.0 || lon != 0.0;       // exact 0,0 = no real fix
+    }
+    QFile f(QDir::homePath() + "/.config/liaisonos/user.json");
+    if (f.open(QIODevice::ReadOnly)) {
+        const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+        if (o.contains("lat") && o.contains("lon")) {
+            lat = o.value("lat").toDouble();
+            lon = o.value("lon").toDouble();
+            // Keys present but null/0/unparseable (toDouble -> 0.0) is a
+            // profile WITHOUT a position: saying "precise 0,0" here put the
+            // station at null island on every map in the net.
+            return (lat != 0.0 || lon != 0.0)
+                   && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0;
+        }
+    }
+    return false;
+}
+
+bool MainWindow::myLatLon(double &lat, double &lon) const
+{
+    if (myPreciseLatLon(lat, lon)) return true;
+    return Geo::gridToLatLon(myGrid(), lat, lon);
+}
+
 void MainWindow::openNetworkMap()
 {
     if (!m_netmap) {
@@ -599,7 +685,7 @@ void MainWindow::pushNetMap()
     self.grid = myGrid();
     self.lastHeard = QDateTime::currentMSecsSinceEpoch();
     double la, lo;
-    if (Geo::gridToLatLon(self.grid, la, lo)) { self.hasPos = true; self.lat = la; self.lon = lo; }
+    if (myLatLon(la, lo)) { self.hasPos = true; self.lat = la; self.lon = lo; }
     // Our direct neighbors = everyone currently in the roster.
     self.neighbors = m_stations.keys();
     nodes.append(self);
@@ -607,10 +693,18 @@ void MainWindow::pushNetMap()
     for (auto it = m_stations.constBegin(); it != m_stations.constEnd(); ++it) {
         NetMapWindow::Node n;
         n.call = it.key();
-        n.grid = it.value().grid;
+        n.grid = knownGrid(it.key());
         n.neighbors = it.value().neighbors;
         n.lastHeard = it.value().lastHeard.toMSecsSinceEpoch();
-        if (Geo::gridToLatLon(n.grid, la, lo)) { n.hasPos = true; n.lat = la; n.lon = lo; }
+        if (Geo::posToLatLon(n.grid, la, lo)) { n.hasPos = true; n.lat = la; n.lon = lo; }
+        else {
+            // Heard only through a relay: its own beacon (the only grid source)
+            // never reaches us. List who hears it so the map can pin it beside
+            // its relay instead of leaving it off the map.
+            for (auto o = m_stations.constBegin(); o != m_stations.constEnd(); ++o)
+                if (o.key() != it.key() && o.value().neighbors.contains(it.key(), Qt::CaseInsensitive))
+                    n.via << o.key();
+        }
         nodes.append(n);
     }
     // The second hop: stations our neighbours hear (their beacons) that we do
@@ -625,8 +719,269 @@ void MainWindow::pushNetMap()
             if (!h.via.contains(it.key())) h.via << it.key();
             h.lastHeard = qMax(h.lastHeard, it.value().lastHeard.toMSecsSinceEpoch());
         }
-    for (const NetMapWindow::Node &h : hidden) nodes.append(h);
+    for (NetMapWindow::Node h : hidden) {
+        h.grid = knownGrid(h.call);
+        if (Geo::posToLatLon(h.grid, la, lo)) { h.hasPos = true; h.lat = la; h.lon = lo; }
+        nodes.append(h);
+    }
+    // Beyond two hops: stations known only from beacon gossip (field 4) — no
+    // neighbour of ours lists them, but the net told us where they are. A
+    // position that crossed N relays deserves a pin like any other.
+    for (auto g = m_reportedGrid.constBegin(); g != m_reportedGrid.constEnd(); ++g) {
+        if (g.key() == m_me || m_stations.contains(g.key()) || hidden.contains(g.key()))
+            continue;
+        NetMapWindow::Node n;
+        n.call = g.key();
+        n.grid = g.value();
+        n.twoHop = true;                     // same "reached through the net" style
+        if (!Geo::posToLatLon(n.grid, la, lo)) continue;
+        n.hasPos = true; n.lat = la; n.lon = lo;
+        nodes.append(n);
+    }
     m_netmap->setData(nodes);
+}
+
+// ---- Remote head (PLAN-socket-protocol.md phase 1, watch-only) -------------
+
+// The roster as a head sees it: every station of m_stations plus the
+// gossip-only ones (m_reportedGrid) — the same population the map draws.
+QJsonArray MainWindow::remoteStationsJson() const
+{
+    QJsonArray arr;
+    double la = 0, lo = 0;
+    for (auto it = m_stations.constBegin(); it != m_stations.constEnd(); ++it) {
+        QJsonObject o;
+        o.insert("call", it.key());
+        const QString g = knownGrid(it.key());
+        if (!g.isEmpty()) o.insert("grid", g);
+        if (!it.value().comment.isEmpty()) o.insert("comment", it.value().comment);
+        if (!it.value().neighbors.isEmpty())
+            o.insert("neighbors", QJsonArray::fromStringList(it.value().neighbors));
+        o.insert("heard", it.value().lastHeard.toMSecsSinceEpoch());
+        if (it.value().qrt) o.insert("qrt", true);
+        if (Geo::posToLatLon(g, la, lo)) { o.insert("lat", la); o.insert("lon", lo); }
+        arr.append(o);
+    }
+    for (auto g = m_reportedGrid.constBegin(); g != m_reportedGrid.constEnd(); ++g) {
+        if (g.key() == m_me || m_stations.contains(g.key())) continue;
+        QJsonObject o;
+        o.insert("call", g.key());
+        o.insert("grid", g.value());
+        o.insert("reported", true);    // known through the net, never heard here
+        if (Geo::posToLatLon(g.value(), la, lo)) { o.insert("lat", la); o.insert("lon", lo); }
+        arr.append(o);
+    }
+    return arr;
+}
+
+// Everything a head needs the moment it signs in: who we are, the channel
+// state, the roster, and the last 50 lines of every open tab — enough to walk
+// in on a conversation. After this, live events keep it current.
+QJsonObject MainWindow::remoteSnapshot() const
+{
+    QJsonObject snap;
+    snap.insert("proto", RemoteHead::kProto);
+    snap.insert("me", m_me);
+    snap.insert("grid", myGrid());
+    double la = 0, lo = 0;
+    if (myLatLon(la, lo)) { snap.insert("lat", la); snap.insert("lon", lo); }
+    snap.insert("busy", QJsonObject{ { "state", m_paceState }, { "waiting", m_waiting } });
+    snap.insert("stations", remoteStationsJson());
+    QJsonArray chans;
+    for (auto it = m_history.constBegin(); it != m_history.constEnd(); ++it) {
+        QJsonObject ch;
+        ch.insert("key", it.key());
+        ch.insert("display", m_display.value(it.key(), it.key()));
+        QJsonArray lines;
+        const QList<Msg> &hist = it.value();
+        for (int i = qMax(0, hist.size() - 50); i < hist.size(); ++i) {
+            const Msg &m = hist[i];
+            QJsonObject l;
+            if (!m.who.isEmpty()) l.insert("who", m.who);
+            l.insert("text", m.text);
+            if (!m.meta.isEmpty()) l.insert("meta", m.meta);
+            if (m.mine) l.insert("mine", true);
+            if (m.system) l.insert("system", true);
+            if (m.seq > 0) { l.insert("seq", m.seq); l.insert("day", m.day); }
+            if (m.at > 0) l.insert("at", m.at);
+            lines.append(l);
+        }
+        ch.insert("lines", lines);
+        chans.append(ch);
+    }
+    snap.insert("channels", chans);
+    return snap;
+}
+
+// Roster changes arrive in bursts (one beacon updates several stations, the
+// age timer sweeps every 30 s): collapse them into one full-roster push.
+// Sending the whole roster keeps the head trivial — render what arrives,
+// no merge logic to get wrong on a phone.
+void MainWindow::remoteRosterSoon()
+{
+    if (m_remoteRoster) m_remoteRoster->start();
+}
+
+void MainWindow::openRemoteAccess()
+{
+    QSettings s;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Mesh25 — Remote access");
+    dlg.setStyleSheet(companionStyle());
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QLabel *info = new QLabel(
+        "A remote head (the phone app, or any protocol-1 client) can watch this "
+        "station from anywhere: roster, rooms, positions. <b>Watch-only</b> — it "
+        "cannot transmit. On the LAN it connects directly; from the internet, "
+        "forward the port on the ISP box to this machine. The head needs this "
+        "station's address, the port and the token.", &dlg);
+    info->setWordWrap(true);
+    lay->addWidget(info);
+
+    QCheckBox *on = new QCheckBox("Allow remote heads (listen on the network)", &dlg);
+    on->setChecked(m_remote->isListening());
+    lay->addWidget(on);
+
+    QFormLayout *form = new QFormLayout();
+    QSpinBox *port = new QSpinBox(&dlg);
+    port->setRange(1024, 65535);
+    port->setValue(int(s.value("remote/port", RemoteHead::kDefaultPort).toUInt()));
+    form->addRow("Port:", port);
+    QLineEdit *tok = new QLineEdit(m_remote->token(), &dlg);
+    tok->setReadOnly(true);
+    QPushButton *regen = new QPushButton("New token", &dlg);
+    QHBoxLayout *tokRow = new QHBoxLayout();
+    tokRow->addWidget(tok, 1);
+    tokRow->addWidget(regen);
+    form->addRow("Token:", tokRow);
+    lay->addLayout(form);
+
+    QLabel *status = new QLabel(&dlg);
+    lay->addWidget(status);
+    lay->addWidget(new QLabel("Connected heads:", &dlg));
+    QListWidget *clients = new QListWidget(&dlg);
+    clients->setFixedHeight(90);
+    lay->addWidget(clients);
+
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    lay->addWidget(bb);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::close);
+
+    auto refresh = [this, status, clients]() {
+        const int n = m_remote->clientCount();
+        if (m_remote->isListening())
+            status->setText(QString("<span style='color:#4ade80'>Listening on port %1 — "
+                                    "%2 head%3 connected</span>")
+                                .arg(m_remote->port()).arg(n).arg(n == 1 ? "" : "s"));
+        else
+            status->setText("<span style='color:#cc4444'>Remote access is off</span>");
+        clients->clear();
+        clients->addItems(m_remote->clientList());
+    };
+    auto apply = [this, on, port, status, refresh]() {
+        QSettings st;
+        st.setValue("remote/enabled", on->isChecked());
+        st.setValue("remote/port", port->value());
+        m_remote->stop();
+        if (on->isChecked() && !m_remote->start(quint16(port->value()))) {
+            status->setText(QString("<span style='color:#cc4444'>Port %1 refused: %2</span>")
+                                .arg(port->value()).arg(m_remote->lastError()));
+            return;
+        }
+        refresh();
+    };
+    connect(on, &QCheckBox::toggled, &dlg, apply);
+    connect(port, &QSpinBox::editingFinished, &dlg, apply);
+    connect(regen, &QPushButton::clicked, &dlg, [this, tok]() {
+        tok->setText(m_remote->regenerateToken());
+    });
+    connect(m_remote, &RemoteHead::clientsChanged, &dlg, refresh);
+
+    refresh();
+    dlg.exec();
+}
+
+void MainWindow::refreshClusterLabels()
+{
+    if (m_clusterStatusLbl) {
+        const QString s = m_remote->peerStatus();
+        m_clusterStatusLbl->setText(
+            s == "linked" ? "<span style='color:#4ade80'>Cluster link UP — one station, two bands</span>"
+            : s == "off"  ? "<span style='color:#cc4444'>No cluster link</span>"
+                          : QString("<span style='color:#FFA500'>%1</span>").arg(s.toHtmlEscaped()));
+    }
+    if (m_clusterCountLbl)
+        m_clusterCountLbl->setText(QString("Frames bridged onto this band: %1").arg(m_clusterBridged));
+}
+
+void MainWindow::openCluster()
+{
+    QSettings s;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Mesh25 — Cluster");
+    dlg.setStyleSheet(companionStyle());
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QLabel *info = new QLabel(
+        "Join this Mesh25 to the one on the OTHER rig: two bands become ONE "
+        "station — every station visible on both, every message flowing across. "
+        "Both instances must run the SAME callsign-SSID. Set this up on ONE side "
+        "only; the other side just needs Remote access listening (its port and "
+        "token go below).", &dlg);
+    info->setWordWrap(true);
+    lay->addWidget(info);
+
+    QCheckBox *on = new QCheckBox("Join as a cluster (connect to the other instance)", &dlg);
+    on->setChecked(s.value("cluster/enabled", false).toBool());
+    lay->addWidget(on);
+
+    QFormLayout *form = new QFormLayout();
+    QLineEdit *host = new QLineEdit(s.value("cluster/host").toString(), &dlg);
+    host->setPlaceholderText("other instance's IP (e.g. 192.168.0.135)");
+    form->addRow("Address:", host);
+    QSpinBox *port = new QSpinBox(&dlg);
+    port->setRange(1024, 65535);
+    port->setValue(int(s.value("cluster/port", RemoteHead::kDefaultPort).toUInt()));
+    form->addRow("Port:", port);
+    QLineEdit *tok = new QLineEdit(s.value("cluster/token").toString(), &dlg);
+    tok->setPlaceholderText("the OTHER station's token (its Remote access dialog)");
+    form->addRow("Token:", tok);
+    lay->addLayout(form);
+
+    m_clusterStatusLbl = new QLabel(&dlg);
+    m_clusterCountLbl  = new QLabel(&dlg);
+    lay->addWidget(m_clusterStatusLbl);
+    lay->addWidget(m_clusterCountLbl);
+
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    lay->addWidget(bb);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::close);
+
+    auto apply = [this, on, host, port, tok]() {
+        QSettings st;
+        st.setValue("cluster/enabled", on->isChecked());
+        st.setValue("cluster/host", host->text().trimmed());
+        st.setValue("cluster/port", port->value());
+        st.setValue("cluster/token", tok->text().trimmed().toUpper());
+        if (on->isChecked() && !host->text().trimmed().isEmpty())
+            m_remote->connectPeer(host->text().trimmed(), quint16(port->value()),
+                                  tok->text().trimmed().toUpper());
+        else
+            m_remote->disconnectPeer();
+        refreshClusterLabels();
+    };
+    connect(on, &QCheckBox::toggled, &dlg, apply);
+    connect(host, &QLineEdit::editingFinished, &dlg, [on, apply]() { if (on->isChecked()) apply(); });
+    connect(tok,  &QLineEdit::editingFinished, &dlg, [on, apply]() { if (on->isChecked()) apply(); });
+    connect(port, &QSpinBox::editingFinished,  &dlg, [on, apply]() { if (on->isChecked()) apply(); });
+    connect(&dlg, &QObject::destroyed, this, [this]() {
+        m_clusterStatusLbl = nullptr;
+        m_clusterCountLbl = nullptr;
+    });
+
+    refreshClusterLabels();
+    dlg.exec();
+    m_clusterStatusLbl = nullptr;            // dlg is on the stack: clear on the way out
+    m_clusterCountLbl = nullptr;
 }
 
 // A parentless, themed, scrollable rich-text window (Help + About share it).
@@ -760,6 +1115,13 @@ void MainWindow::openHelp()
         "<b>Route health</b>: when messages through a hop are not delivered twice, that hop is left "
         "out of the routes until it is seen working again (Learned routes ▸ Health).</p>"
 
+        "<h3 style='color:%1;'>Audio levels (Direwolf modes)</h3>"
+        "<p><b>Network ▸ Audio levels…</b> shows how loud each station's audio arrives at this receiver, "
+        "as measured by Direwolf (about 50 is ideal; compare a station with the others). The station list "
+        "shows it too (🔊48). Double-click a station to tell it how it arrives here — a line is prepared "
+        "in its talk, you press Send. On FM the power meter says nothing about audio: this is how to set "
+        "your soundcard output. Radios with a built-in KISS TNC report no level.</p>"
+
         "<h3 style='color:%1;'>Network map</h3>"
         "<p>Who-hears-whom (A→B: A hears B). Drag nodes, wheel to zoom, <b>Re-layout</b> to "
         "auto-spread. <b>Right-click a node</b> to chat or mail; click a station for the "
@@ -869,6 +1231,14 @@ void MainWindow::openHelp()
         "reçus et la distance, et les note dans <i>~/.local/share/liaisonos/mesh25/rangetest.csv</i>. "
         "<b>Santé des routes</b> : quand deux messages par un saut ne sont pas livrés, ce saut est "
         "retiré des routes jusqu'à ce qu'il fonctionne de nouveau (Learned routes ▸ Health).</p>"
+
+        "<h3 style='color:%1;'>Niveaux audio (modes Direwolf)</h3>"
+        "<p><b>Network ▸ Audio levels…</b> montre à quel niveau l'audio de chaque station arrive à ce "
+        "récepteur, mesuré par Direwolf (environ 50 est idéal; comparez une station aux autres). La liste "
+        "des stations l'affiche aussi (🔊48). Double-cliquez une station pour lui dire comment elle arrive "
+        "ici — une ligne est préparée dans sa conversation, vous appuyez sur Send. En FM, le wattmètre ne "
+        "dit rien de l'audio : c'est ainsi qu'on règle la sortie de la carte de son. Les radios avec un TNC "
+        "KISS intégré ne rapportent aucun niveau.</p>"
 
         "<h3 style='color:%1;'>Carte réseau</h3>"
         "<p>Qui-entend-qui (A→B : A entend B). Déplacez les nœuds, zoom à la molette, "
@@ -1141,6 +1511,119 @@ void MainWindow::openTrace(const QString &target)
         }
 }
 
+void MainWindow::openAudioLevels()
+{
+    if (!m_audioDlg) {
+        QDialog *dlg = new QDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->setWindowTitle("Audio levels — LiaisonOS Mesh25");
+        dlg->resize(640, 360);
+        QVBoxLayout *lay = new QVBoxLayout(dlg);
+        m_audioNote = new QLabel(dlg);
+        m_audioNote->setWordWrap(true);
+        lay->addWidget(m_audioNote);
+        m_audioTree = new QTreeWidget(dlg);
+        m_audioTree->setRootIsDecorated(false);
+        m_audioTree->setHeaderLabels({ "Station", "Arrives at", "Last", "Tones", "Frames", "Heard", "" });
+        m_audioTree->setContextMenuPolicy(Qt::CustomContextMenu);
+        lay->addWidget(m_audioTree, 1);
+        // Tell a station how it arrives here: opens a talk with the line ready (not sent).
+        auto tell = [this](const QString &call) {
+            if (!m_audio || call.isEmpty()) return;
+            const auto st = m_audio->stations().value(call);
+            const auto v = m_audio->verdict(call);
+            const int med = m_audio->median();
+            QString text = QString("Your audio arrives here at %1").arg(st.average());
+            const int ref = med > 0 ? med : 50;
+            if (v == AudioLevels::Verdict::Low)
+                text += st.average() * 3 < ref ? " — far too low, raise your output a lot"
+                                               : " — a bit low, raise your output a little";
+            if (v == AudioLevels::Verdict::High)
+                text += st.average() > ref * 2 ? " — far too high, lower your output a lot"
+                                               : " — a bit high, lower your output a little";
+            if (v == AudioLevels::Verdict::Ok)   text += " — good";
+            if (med > 0) text += QString(" (others here: about %1)").arg(med);
+            openDmTo(call);
+            m_input->setText(text + ".");
+            m_input->setFocus();
+        };
+        connect(m_audioTree, &QTreeWidget::itemDoubleClicked, dlg, [tell](QTreeWidgetItem *it) {
+            if (it) tell(it->data(0, Qt::UserRole).toString()); });
+        connect(m_audioTree, &QTreeWidget::customContextMenuRequested, dlg, [this, tell](const QPoint &p) {
+            QTreeWidgetItem *it = m_audioTree->itemAt(p);
+            if (!it) return;
+            const QString call = it->data(0, Qt::UserRole).toString();
+            QMenu m;
+            m.addAction(QString("✉  Tell %1 how it arrives here…").arg(call), [tell, call]() { tell(call); });
+            m.exec(m_audioTree->viewport()->mapToGlobal(p));
+        });
+        QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
+        lay->addWidget(bb);
+        connect(bb, &QDialogButtonBox::rejected, dlg, &QDialog::close);
+        QTimer *t = new QTimer(dlg);                    // "Heard" ages while open
+        connect(t, &QTimer::timeout, this, [this]() { fillAudioLevels(); });
+        t->start(5000);
+        connect(dlg, &QObject::destroyed, this, [this]() { m_audioDlg = nullptr; m_audioTree = nullptr; m_audioNote = nullptr; });
+        m_audioDlg = dlg;
+    }
+    fillAudioLevels();
+    m_audioDlg->show();
+    m_audioDlg->raise();
+    m_audioDlg->activateWindow();
+}
+
+void MainWindow::fillAudioLevels()
+{
+    if (!m_audioTree) return;
+    if (!m_audio) {
+        m_audioNote->setText("<b>Only with the Direwolf (soundcard) modes.</b> This station uses a radio's "
+                             "built-in KISS TNC, which does not report audio levels.");
+        m_audioTree->clear();
+        return;
+    }
+    const int med = m_audio->median();
+    m_audioNote->setText(QString("How loud each station's audio arrives at <b>this</b> receiver, from Direwolf "
+                                 "(about 50 is ideal; compare a station with the others). "
+                                 "Double-click a station to tell it how it arrives here.%1")
+                             .arg(!m_audio->active() ? "<br><b>No Direwolf output found yet.</b>"
+                                  : med > 0 ? QString("<br>Stations here arrive at about <b>%1</b>.").arg(med)
+                                            : QString("<br>Nothing decoded yet.")));
+    const QString keep = m_audioTree->currentItem() ? m_audioTree->currentItem()->data(0, Qt::UserRole).toString() : QString();
+    m_audioTree->clear();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QList<QString> calls = m_audio->stations().keys();
+    std::sort(calls.begin(), calls.end());
+    for (const QString &c : calls) {
+        const auto st = m_audio->stations().value(c);
+        if (st.last.isEmpty()) continue;
+        const auto &l = st.last.last();
+        const qint64 ago = (now - l.ts) / 1000;
+        const auto v = m_audio->verdict(c);
+        auto *it = new QTreeWidgetItem(m_audioTree, {
+            c, QString::number(st.average()), QString::number(l.level),
+            QString("%1/%2").arg(l.mark).arg(l.space), QString::number(st.frames),
+            l.ts == 0 ? QString("earlier") : ago < 60 ? QString("%1 s").arg(ago) : QString("%1 min").arg(ago / 60),
+            AudioLevels::verdictText(v) });
+        it->setData(0, Qt::UserRole, c);
+        const QString col = v == AudioLevels::Verdict::Low ? "#FFA500" : v == AudioLevels::Verdict::High ? "#ff6b6b"
+                          : v == AudioLevels::Verdict::Ok ? "#7ee787" : "#9e9e9e";
+        it->setForeground(6, QBrush(QColor(col)));
+        it->setForeground(1, QBrush(QColor(col)));
+        if (c == keep) m_audioTree->setCurrentItem(it);
+    }
+    for (int i = 0; i < m_audioTree->columnCount(); ++i) m_audioTree->resizeColumnToContents(i);
+}
+
+RawViewWindow *MainWindow::rawViewWindow()
+{
+    if (!m_rawView) {
+        // Parentless -> its own window, not pinned on top of the main window.
+        m_rawView = new RawViewWindow(nullptr);
+        WindowMemory::attach(m_rawView, "rawview");
+    }
+    return m_rawView;
+}
+
 RangeTestWindow *MainWindow::rangeWindow()
 {
     if (!m_range) {
@@ -1369,7 +1852,10 @@ QString MainWindow::companionStyle() const
         "QTableWidget { background: %2; border: 1px solid %5; color: %3; gridline-color: %5; }"
         "QTableWidget::item:selected { background: #1f8f4a; color: #fff; }"
         "QHeaderView::section { background: %6; color: %3; border: 1px solid %5; padding: 4px; }"
-        "QLineEdit, QComboBox { background: %4; border: 1px solid %5; padding: 6px; color: %3; font-size: %8px; }"
+        "QLineEdit, QComboBox, QSpinBox { background: %4; border: 1px solid %5; padding: 6px; color: %3; font-size: %8px; }"
+        "QCheckBox { background: transparent; spacing: 8px; }"
+        "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid %5; background: %4; }"
+        "QCheckBox::indicator:checked { background: #1f8f4a; border: 1px solid #27a85a; }"
         "QComboBox QAbstractItemView { background: %2; color: %3; selection-background-color: #1f8f4a; }"
         "QPushButton { background: #1f8f4a; border: none; padding: 6px 12px; color: #fff; font-weight: bold; font-size: %7px; }"
         "QPushButton:hover, QPushButton:checked { background: #27a85a; }"
@@ -1735,6 +2221,9 @@ void MainWindow::initBackend()
 
     appendSystem("CQ", QString("Opening TNC: %1").arg(m_kissDevice));
     connect(m_tnc, &KissTnc::frameReceived, this, [this]() { kissRadioHeard(); });
+    connect(m_tnc, &KissTnc::rawFrame, this, [this](bool tx, const QByteArray &ax25, bool ok) {
+        if (m_rawView) m_rawView->addFrame(tx, ax25, ok);
+    });
     connect(m_tnc, &KissTnc::kissState, this, [this](bool ok, const QString &msg) {
         if (ok) { if (m_kissBar && m_kissBar->isVisible()) showKissBar(false); return; }
         // The port is open but the TNC is at its command prompt: red, loud.
@@ -1748,6 +2237,16 @@ void MainWindow::initBackend()
     });
     m_engine->start();                 // emits 'ready'
     m_tnc->open(m_kissDevice, m_baud); // connects + emits status open/close
+    // Direwolf (soundcard) modes: read how loud each station arrives here.
+    if (m_kissDevice.startsWith("kiss://", Qt::CaseInsensitive)) {
+        m_audio = new AudioLevels(this);
+        connect(m_audio, &AudioLevels::levelHeard, this, [this]() {
+            if (m_audioDlg) fillAudioLevels();
+            refreshRoster();
+        });
+        m_audio->start();
+        refreshRoster();                // what Direwolf decoded before we started shows at once
+    }
     // Not up a few seconds after start: say so (a link that comes up hides it).
     QTimer::singleShot(4000, this, [this]() {
         if (m_tnc && !m_tnc->isConnected()) showKissBar(true, m_tnc->status());
@@ -2012,6 +2511,22 @@ void MainWindow::stopScenario()
 void MainWindow::onEngineEvent(const QString &type, const QVariantMap &data)
 {
     if (type == "routes") { fillRoutes(data); return; }   // only the Routes view asks for it
+    // Cluster frames carry raw bytes: handled here, BEFORE the JSON conversion
+    // (QJson would mangle a QByteArray). They go to the peer, not the GUI.
+    if (type == "cluster-heard") {
+        if (m_remote)
+            m_remote->sendToPeers("heard", QJsonObject{
+                { "src",  data.value("src").toString() },
+                { "dest", data.value("dest").toString() },
+                { "info", QString::fromLatin1(data.value("info").toByteArray().toBase64()) } });
+        return;
+    }
+    if (type == "cluster-roster-out") {
+        if (m_remote)
+            m_remote->sendToPeers("roster", QJsonObject{
+                { "stations", QJsonArray::fromVariantList(data.value("stations").toList()) } });
+        return;
+    }
     handleEvent(type, QJsonObject::fromVariantMap(data));
 #ifdef MESH25_DRILL
     // A loaded scenario watches the same event stream the GUI does, so its
@@ -2043,6 +2558,7 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         setWindowTitle(QString("Mesh25 — %1").arg(m_me));
         setStatus(QString("Ready as %1%2")
                       .arg(m_me, signing ? "  (signing on)" : "  (unsigned)"), "#4ade80");
+        if (m_remote) m_remote->setIdentity(m_me, myGrid());
 #ifdef MESH25_NOBEACONS
         drillLog("drill build: automatic beacons OFF (--nobeacons) - Ctrl+B / scenario cues only");
 #endif
@@ -2086,6 +2602,33 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
     }
     else if (type == "beacon-sent") {
         // our own beacon went out — no roster entry (we don't list ourselves)
+    }
+    else if (type == "grid") {
+        // A station's position learned through the net (a neighbour's beacon
+        // report or gossip): it can now sit at its true spot on the map.
+        m_reportedGrid.insert(o.value("call").toString().toUpper(),
+                              o.value("grid").toString());
+        refreshRoster();
+        if (m_netmap && m_netmap->isVisible()) pushNetMap();
+    }
+    else if (type == "cluster-roster") {
+        // The other band's stations: on this roster too — ONE station, one view.
+        for (const QJsonValue &v : o.value("stations").toArray()) {
+            const QJsonObject st = v.toObject();
+            upsertStation(st.value("call").toString(), QStringLiteral("(other band)"),
+                          st.value("grid").toString(), QStringList());
+        }
+        if (m_netmap && m_netmap->isVisible()) pushNetMap();
+    }
+    else if (type == "cluster-bridged") {
+        ++m_clusterBridged;
+        refreshClusterLabels();
+    }
+    else if (type == "cluster") {
+        appendSystem("CQ", o.value("on").toBool()
+                     ? QString("📡 Cluster link up — this station now spans both bands.")
+                     : QString("📡 Cluster link down — this band only."));
+        refreshClusterLabels();
     }
     else if (type == "mail") {
         const QString from = o.value("from").toString();
@@ -2276,8 +2819,13 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         }
     }
     else if (type == "dm-acked") {
+        const bool late = o.value("late").toBool();
         setDmStatus(o.value("channel").toString(), o.value("day").toString(), o.value("seq").toInt(),
-                    "✓ delivered");
+                    late ? "✓ delivered (late)" : "✓ delivered");
+        if (late)                                 // it had shown ✗ — say it came through
+            appendSystem(o.value("channel").toString(),
+                         QString("#%1 was delivered after all — %2 got it and acknowledged.")
+                             .arg(o.value("seq").toInt()).arg(o.value("channel").toString()));
     }
     else if (type == "dm-hop") {            // the relay was heard passing our line on
         setDmStatus(o.value("channel").toString(), o.value("day").toString(), o.value("seq").toInt(),
@@ -2676,6 +3224,9 @@ void MainWindow::showQrt(const QString &from, const QStringList &channels)
 // they would hear it on voice: busy, how many of their lines are waiting.
 void MainWindow::updatePaceHint()
 {
+    if (m_remote)
+        m_remote->broadcast("busy", QJsonObject{
+            { "state", m_paceState }, { "waiting", m_waiting } });
     if (m_signedOff) return;
     if (m_waiting > 0) {
         setStatus(QString("⏳ Frequency %1 — %2 line%3 waiting, sent when it clears (Esc takes the last back)")
@@ -2806,6 +3357,10 @@ void MainWindow::setDmStatus(const QString &channel, const QString &day, int seq
             if (cut >= 0) m.meta.truncate(cut);
             m.meta += " · " + status;
             renderChannel(it.key());
+            if (m_remote)
+                m_remote->broadcast("msg", QJsonObject{
+                    { "chan", it.key() }, { "day", m.day }, { "seq", seq },
+                    { "status", status } });
             return;
         }
     }
@@ -3032,6 +3587,10 @@ void MainWindow::startBeaconIfEnabled()
     cmd.insert("intervalMin", m_beaconInterval);
     cmd.insert("text", m_beaconText);
     cmd.insert("grid", myGrid());
+    {
+        double pla = 0, plo = 0;
+        cmd.insert("pos", myPreciseLatLon(pla, plo) ? Geo::posString(pla, plo) : QString());
+    }
     cmd.insert("gpsTime", gpsFixFresh());   // Slice 7: GPS → aligned-slot beacons
     engineCommand(cmd);
     m_beaconUsedGps = gpsFixFresh();
@@ -3094,6 +3653,10 @@ void MainWindow::beaconNow()
     cmd.insert("action", "once");      // bridge sends a single beacon immediately
     cmd.insert("text", m_beaconText);
     cmd.insert("grid", myGrid());
+    {
+        double pla = 0, plo = 0;
+        cmd.insert("pos", myPreciseLatLon(pla, plo) ? Geo::posString(pla, plo) : QString());
+    }
     engineCommand(cmd);
     setStatus(QString("Beacon sent: \"%1\"").arg(m_beaconText), "#4ade80");
 }
@@ -3293,6 +3856,17 @@ void MainWindow::onRosterActivated()
     openDmTo(call);
 }
 
+QString MainWindow::knownGrid(const QString &call) const
+{
+    // The engine's grid table is the authority: it keeps the best position it
+    // has seen (precise "lat;lon" from a beacon's field 5 beats the coarse
+    // grid, first-hand beats second-hand). The station's own grid field is
+    // the fallback for anything learned before the engine reported.
+    const QString rep = m_reportedGrid.value(call.toUpper());
+    if (!rep.isEmpty()) return rep;
+    return m_stations.value(call).grid;
+}
+
 void MainWindow::upsertStation(const QString &callsign, const QString &comment,
                                const QString &grid, const QStringList &neighbors)
 {
@@ -3342,17 +3916,19 @@ void MainWindow::refreshRoster()
         return m_stations[a].lastHeard > m_stations[b].lastHeard;
     });
     double myLa = 0, myLo = 0;
-    const bool haveMine = Geo::gridToLatLon(myGrid(), myLa, myLo);
+    const bool haveMine = myLatLon(myLa, myLo);
 
     for (const QString &call : calls) {
         const Station &st = m_stations[call];
+        const QString kg = knownGrid(call);
         const qint64 secs = st.lastHeard.secsTo(now);
         QString age = secs < 60 ? "now"
                     : secs < 3600 ? QString("%1m").arg(secs / 60)
                     : QString("%1h").arg(secs / 3600);
         QString dist;
         double la, lo;
-        if (haveMine && Geo::gridToLatLon(st.grid, la, lo)) {
+        const bool havePos = Geo::posToLatLon(kg, la, lo);
+        if (haveMine && havePos) {
             const int km = (int) std::lround(Geo::distanceKm(myLa, myLo, la, lo));
             dist = QString(" · %1 km").arg(km);
         }
@@ -3360,13 +3936,22 @@ void MainWindow::refreshRoster()
         if (!st.comment.isEmpty()) label += "  —  " + st.comment;
         label += QString("   (%1%2)").arg(age, dist);
         if (st.qrt) label += "   QRT " + st.qrtAt.toString("HH:mm");
+        if (m_audio && m_audio->stations().contains(call.toUpper())) {
+            const int lv = m_audio->stations().value(call.toUpper()).average();
+            const auto v = m_audio->verdict(call);
+            label += QString("   🔊%1%2").arg(lv).arg(v == AudioLevels::Verdict::Low ? " low"
+                                                  : v == AudioLevels::Verdict::High ? " high" : "");
+        }
 
         QTreeWidgetItem *top = new QTreeWidgetItem(m_roster);
         top->setText(0, label);
         top->setData(0, Qt::UserRole, call);
         top->setData(0, Qt::UserRole + 1, "direct");
+        // A precise "lat;lon" shows as its grid square — familiar to the eye;
+        // the map still places the pin at the exact spot.
+        const QString kgDisp = (havePos && kg.contains(';')) ? Geo::latLonToGrid(la, lo) : kg;
         top->setToolTip(0, QString("%1%2 — heard %3 ago. Double-click to DM.")
-                           .arg(call, st.grid.isEmpty() ? QString() : (" (" + st.grid + ")"), age));
+                           .arg(call, kgDisp.isEmpty() ? QString() : (" (" + kgDisp + ")"), age));
         if (secs > 1800 || st.qrt) top->setForeground(0, QBrush(QColor("#888")));
 
         // Children = who this station can relay to: its beaconed neighbours
@@ -3396,6 +3981,7 @@ void MainWindow::refreshRoster()
         top->setExpanded(m_expanded.contains(call) || (hasHidden && !m_collapsedByUser.contains(call)));
     }
     fitRosterWidth();
+    remoteRosterSoon();
 }
 
 // Clear every room's local view at once — no prompt. Local only: nothing is
@@ -3427,6 +4013,11 @@ void MainWindow::fitRosterWidth()
     if (!m_split || !m_roster) return;
     const int total = m_split->width();
     if (total <= 0) return;                       // not laid out yet
+    // Pre-show the splitter only has a tiny default width: sizing against it
+    // computes a negative chat pane, which collapses to 0 and STAYS collapsed
+    // (the roster then fills the whole window). Keep the 180/500 startup
+    // sizes until the window is actually on screen.
+    if (!m_split->isVisible()) return;
     m_roster->ensurePolished();                   // stylesheet font applied before measuring
 
     // Measure the widest VISIBLE entry directly (text + its tree indent).
@@ -3554,6 +4145,13 @@ void MainWindow::appendMessage(const QString &channelKey, const QString &who,
     log->append(msgHtml(m, currentTheme()));
     log->verticalScrollBar()->setValue(log->verticalScrollBar()->maximum());
     scheduleHistorySave();
+    if (m_remote) {
+        QJsonObject l{ { "chan", channelKey }, { "who", m.who }, { "text", m.text },
+                       { "meta", m.meta }, { "at", m.at } };
+        if (m.mine) l.insert("mine", true);
+        if (m.seq > 0) { l.insert("seq", m.seq); l.insert("day", m.day); }
+        m_remote->broadcast("line", l);
+    }
 }
 
 void MainWindow::appendSystem(const QString &channelKey, const QString &text)
@@ -3566,6 +4164,10 @@ void MainWindow::appendSystem(const QString &channelKey, const QString &text)
     log->append(msgHtml(m, currentTheme()));
     log->verticalScrollBar()->setValue(log->verticalScrollBar()->maximum());
     scheduleHistorySave();
+    if (m_remote)
+        m_remote->broadcast("line", QJsonObject{
+            { "chan", key }, { "text", text }, { "system", true },
+            { "at", QDateTime::currentMSecsSinceEpoch() } });
 }
 
 void MainWindow::setStatus(const QString &text, const QString &color)

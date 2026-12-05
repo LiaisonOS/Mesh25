@@ -1,7 +1,8 @@
 //
 // Author  : Sylvain Deguire (VA2OPS)
 // Date    : November 2026
-// Purpose : Offline .mbtiles reader for Mesh25 (see MapTiles.h).
+// Purpose : Shared LiaisonOS online-tile cache reader for Mesh25 (see
+//           MapTiles.h).
 //
 
 #include "MapTiles.h"
@@ -9,150 +10,256 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocale>
 #include <QSet>
 #include <QtGlobal>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QVariant>
+#include <algorithm>
 #include <cmath>
 
-static const char *kTileDirs[] = {
-    // runtime (installed node) first, then dev-box locations
-    "/.local/share/emcomm-tools/mbtileserver/tilesets",
-    "/mbtiles",
-    "/emcomm-tools/mbtiles",
-};
+static const char *kLegacyCacheDir = "/YAAC/mapcache";
+
+QString MapTiles::cacheDir()
+{
+    return QDir::homePath() + "/.local/share/liaisonos/mapcache";
+}
 
 MapTiles::MapTiles()
 {
+    migrateLegacy();
+    discoverCaches();
+}
+
+// One-time move of the legacy ~/YAAC/mapcache into the shared LiaisonOS
+// location, with a symlink left at the old path so an un-updated YAAC (or
+// anything else holding the old path) keeps reading AND writing the same
+// files. Idempotent: a legacy path that is already a symlink is done.
+void MapTiles::migrateLegacy()
+{
+    const QString oldDir = QDir::homePath() + kLegacyCacheDir;
+    const QString newDir = cacheDir();
+    QFileInfo oldInfo(oldDir);
+    if (!oldInfo.exists() || oldInfo.isSymLink()) return;
+    QDir().mkpath(newDir);
+    // Move every cache db that does not already exist at the new home (never
+    // overwrite: if both exist, the new one is the live one, the old copy is
+    // left for the operator).
+    bool allMoved = true;
+    const QStringList dbs = QDir(oldDir).entryList({"*.db"}, QDir::Files);
+    for (const QString &fn : dbs) {
+        if (QFileInfo::exists(newDir + "/" + fn)) { allMoved = false; continue; }
+        if (!QFile::rename(oldDir + "/" + fn, newDir + "/" + fn)) allMoved = false;
+    }
+    // Replace the emptied legacy dir with a symlink to the shared location.
+    if (allMoved && QDir(oldDir).entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot).isEmpty()) {
+        if (QDir().rmdir(oldDir))
+            QFile::link(newDir, oldDir);
+    }
+}
+
+void MapTiles::discoverCaches()
+{
     const QString home = QDir::homePath();
-    QStringList dirs;
+    QString dir = cacheDir();
+    QDir().mkpath(dir);
+    QHash<QString, CacheSource> byFile;
 
-    // MESH25_TILES overrides discovery entirely (same convention as
-    // MESH25_KISS for the TNC): point it at one directory of .mbtiles.
-    // Set it to a directory with no tilesets to exercise the "no maps"
-    // path without touching the installed ones.
-    const QString env = qEnvironmentVariable("MESH25_TILES");
-    if (!env.isEmpty()) {
-        dirs << env;
-    } else {
-        for (const char *d : kTileDirs) dirs << home + d;
-        dirs << "/opt/emcomm-tools/mbtiles" << "/usr/share/emcomm-tools/mbtiles";
-    }
-
-    // Entries here are frequently SYMLINKS — et-firstboot / et-tile-downloader
-    // seed them per-file from /etc/skel (ISO-baked) or from a USB tilesets dir.
-    // A dangling link (USB pulled, skel file gone) still shows up in entryList,
-    // so "directory contains *.mbtiles" is NOT proof of a usable tileset: take
-    // the first directory that yields at least one tileset we can actually
-    // open, otherwise a dir full of broken links masks good tiles further down.
-    for (const QString &d : dirs) {
-        if (!QDir(d).exists()) continue;
-        const QStringList files = QDir(d).entryList({"*.mbtiles"}, QDir::Files);
-        if (files.isEmpty()) continue;
-        for (const QString &fn : files) {
-            const QString path = d + "/" + fn;
-            if (!QFileInfo::exists(path)) continue;      // dangling symlink
-            const QString conn = openConn(path);
-            if (conn.isEmpty()) continue;
-            QSqlDatabase db = QSqlDatabase::database(conn);
-            TileSet ts; ts.file = path;
-            QSqlQuery q(db);
-            if (q.exec("SELECT name,value FROM metadata")) {
-                QHash<QString, QString> md;
-                while (q.next()) md.insert(q.value(0).toString(), q.value(1).toString());
-                ts.minZ = md.value("minzoom", "0").toInt();
-                ts.maxZ = md.value("maxzoom", "10").toInt();
-                const QStringList b = md.value("bounds").split(',');   // minLon,minLat,maxLon,maxLat
-                if (b.size() == 4) {
-                    ts.minLon = b[0].toDouble(); ts.minLat = b[1].toDouble();
-                    ts.maxLon = b[2].toDouble(); ts.maxLat = b[3].toDouble();
-                }
-            }
-            m_sets.append(ts);
-        }
-        if (!m_sets.isEmpty()) { m_dir = d; return; }    // usable tiles found here
-    }
-}
-
-// Where et-firstboot and et-tile-downloader install tilesets (TILESET_DIR in
-// both). Entries may be symlinks into /etc/skel or a USB tilesets dir.
-QString MapTiles::canonicalDir()
-{
-    // Honour the override so the Tiles dialog names the directory actually
-    // in use, not a path we are not reading.
-    const QString env = qEnvironmentVariable("MESH25_TILES");
-    if (!env.isEmpty()) return env;
-    return QDir::homePath() + "/.local/share/emcomm-tools/mbtileserver/tilesets";
-}
-
-QStringList MapTiles::files() const
-{
-    QStringList out;
-    for (const TileSet &ts : m_sets) out << ts.file;
-    return out;
-}
-
-// The shared catalog both downloaders read. Absent (or unreadable) is fine —
-// we then describe only what is installed.
-QList<MapTiles::CatalogEntry> MapTiles::catalog() const
-{
-    QList<CatalogEntry> out;
-    QSet<QString> seen;
-
-    QFile f("/opt/emcomm-tools/conf/tiles.json");
-    if (f.open(QIODevice::ReadOnly)) {
+    // Provider definitions: the LiaisonOS config first, else the legacy YAAC
+    // one (it holds the operator's API keys until YAAC writes the new path).
+    for (const QString &cfg : { home + "/.config/liaisonos/tile-sources.json",
+                                home + "/.YAAC/tile-sources.json" }) {
+        QFile f(cfg);
+        if (!f.open(QIODevice::ReadOnly)) continue;
         const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
-        const QJsonObject files = root.value("files").toObject();
-        for (auto it = files.constBegin(); it != files.constEnd(); ++it) {
-            const QJsonObject v = it.value().toObject();
-            CatalogEntry e;
-            e.filename  = it.key();
-            e.label     = v.value("label").toString(it.key());
-            e.size      = v.value("size").toString();
-            e.mandatory = v.value("mandatory").toBool(false);
-            for (const TileSet &ts : m_sets)
-                if (QFileInfo(ts.file).fileName() == e.filename) { e.installed = true; break; }
-            seen.insert(e.filename);
-            out.append(e);
+        for (const QJsonValue &v : root.value("sources").toArray()) {
+            const QJsonObject o = v.toObject();
+            CacheSource s;
+            s.enabled     = o.value("enabled").toBool(true);
+            s.name        = o.value("name").toString();
+            s.urlTemplate = o.value("urlTemplate").toString();
+            s.apiKey      = o.value("apiKey").toString();
+            s.attribution = o.value("attribution").toString();
+            s.minZ        = o.value("minZoom").toInt(1);
+            s.maxZ        = o.value("maxZoom").toInt(19);
+            QString cf    = o.value("cacheFile").toString();
+            if (s.name.isEmpty() || cf.isEmpty()) continue;
+            // Config may carry an absolute legacy path: keep only the file
+            // name — every cache lives in the shared directory now (the
+            // legacy dir is a symlink to it anyway).
+            s.file = dir + "/" + QFileInfo(cf).fileName();
+            if (!byFile.contains(s.file)) byFile.insert(s.file, s);
         }
+        break;    // first readable config wins
     }
 
-    // Tilesets present on the node that the catalog doesn't know about.
-    for (const TileSet &ts : m_sets) {
-        const QString fn = QFileInfo(ts.file).fileName();
-        if (seen.contains(fn)) continue;
-        CatalogEntry e;
-        e.filename = fn;
-        e.label = fn;
-        e.size = QLocale().formattedDataSize(QFileInfo(ts.file).size());
-        e.installed = true;
-        out.append(e);
+    // Built-in providers, the SAME defaults as the LiaisonSAR plugin, so a
+    // machine with no config at all can still fetch. A config entry with the
+    // same cache file wins (it may carry an API key).
+    struct Def { const char *name, *url, *db, *attrib; int minZ, maxZ; };
+    static const Def kDefaults[] = {
+        { "OpenStreetMap",    "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+          "OpenStreetMap.db",   "© OpenStreetMap contributors",     1, 19 },
+        { "Tracestrack",      "https://tile.tracestrack.com/topo_fr/{z}/{x}/{y}.png?key={api_key}",
+          "TracesTrack.db",     "© Tracestrack / OSM contributors", 1, 19 },
+        { "Thunderforest",    "https://tile.thunderforest.com/outdoors/{z}/{x}/{y}.png?apikey={api_key}",
+          "Thunderforest.db",   "© Thunderforest / OSM contributors", 1, 22 },
+        { "OpenTopoMap",      "https://tile.opentopomap.org/{z}/{x}/{y}.png",
+          "OpenTopoMap.db",     "© OpenTopoMap / OSM contributors", 1, 17 },
+        { "Google Map",       "https://mt0.google.com/vt/lyrs=m&x={x}&y={y}&z={z}",
+          "GoogleMap.db",       "© Google",                         1, 21 },
+        { "Google Satellite", "https://mt0.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
+          "GoogleSatellite.db", "© Google",                         1, 21 },
+    };
+    for (const Def &d : kDefaults) {
+        const QString path = dir + "/" + QString::fromLatin1(d.db);
+        if (byFile.contains(path)) continue;
+        CacheSource s;
+        s.name        = QString::fromLatin1(d.name);
+        s.urlTemplate = QString::fromLatin1(d.url);
+        s.attribution = QString::fromUtf8(d.attrib);
+        s.minZ        = d.minZ;
+        s.maxZ        = d.maxZ;
+        s.file        = path;
+        byFile.insert(path, s);
     }
-    return out;
+
+    // Cache files on disk nothing mentions (e.g. copied from another machine).
+    for (const QString &fn : QDir(dir).entryList({"*.db"}, QDir::Files)) {
+        const QString path = dir + "/" + fn;
+        if (byFile.contains(path)) continue;
+        CacheSource s;
+        s.name = QFileInfo(fn).completeBaseName();
+        s.file = path;
+        byFile.insert(path, s);
+    }
+
+    for (const CacheSource &s : byFile)
+        if (QFileInfo::exists(s.file) || !s.urlTemplate.isEmpty()) m_cache.append(s);
+    std::sort(m_cache.begin(), m_cache.end(),
+              [](const CacheSource &a, const CacheSource &b) { return a.name < b.name; });
+}
+
+bool MapTiles::isCacheSource(const QString &file) const
+{
+    for (const CacheSource &s : m_cache)
+        if (s.file == file) return true;
+    return false;
+}
+
+QString MapTiles::attributionFor(const QString &file) const
+{
+    for (const CacheSource &s : m_cache)
+        if (s.file == file) return s.attribution;
+    return QString();
 }
 
 QString MapTiles::labelFor(const QString &file) const
 {
-    const QString fn = QFileInfo(file).fileName();
-    for (const CatalogEntry &e : catalog())
-        if (e.filename == fn) return e.label;
-    return fn;
+    for (const CacheSource &s : m_cache)
+        if (s.file == file) return s.name + " (shared cache)";
+    return QFileInfo(file).fileName();
+}
+
+void MapTiles::reload()
+{
+    m_cache.clear();
+    m_cacheTs.clear();
+    discoverCaches();
+}
+
+// One shared config for every LiaisonOS app (the YAAC plugin reads and writes
+// the same file). Unknown top-level keys of an existing config (defaultSource,
+// fallbackSource...) are carried over untouched.
+bool MapTiles::saveSources(const QList<CacheSource> &sources)
+{
+    const QString home = QDir::homePath();
+    const QString path = home + "/.config/liaisonos/tile-sources.json";
+    QJsonObject root;
+    for (const QString &cfg : { path, home + "/.YAAC/tile-sources.json" }) {
+        QFile f(cfg);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        root = QJsonDocument::fromJson(f.readAll()).object();
+        break;
+    }
+    root.insert("cacheDirectory", cacheDir());
+    QJsonArray arr;
+    for (const CacheSource &s : sources) {
+        QJsonObject o;
+        o.insert("name",        s.name);
+        o.insert("urlTemplate", s.urlTemplate);
+        o.insert("cacheFile",   QFileInfo(s.file).fileName());
+        o.insert("apiKey",      s.apiKey);
+        o.insert("attribution", s.attribution);
+        o.insert("minZoom",     s.minZ);
+        o.insert("maxZoom",     s.maxZ);
+        o.insert("enabled",     s.enabled);
+        arr.append(o);
+    }
+    root.insert("sources", arr);
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    out.close();
+    reload();
+    return true;
+}
+
+QString MapTiles::defaultFile() const
+{
+    // Predictable default: OpenStreetMap, always — unless the operator pinned
+    // another provider (the caller checks the pin before asking us).
+    QString first;
+    for (const CacheSource &s : m_cache) {
+        if (!s.enabled) continue;
+        if (s.name == "OpenStreetMap") return s.file;
+        if (first.isEmpty()) first = s.file;
+    }
+    return first;
+}
+
+int MapTiles::tileSize(const QString &file) const
+{
+    if (!isCacheSource(file)) return 0;
+    auto it = m_cacheTs.constFind(file);
+    if (it != m_cacheTs.constEnd()) return it.value();
+    int size = 256;                               // the web-tile standard
+    const QString conn = openConn(file);
+    if (!conn.isEmpty()) {
+        QSqlQuery q(QSqlDatabase::database(conn));
+        if (q.exec("SELECT data FROM tiles LIMIT 1") && q.next()) {
+            QImage img;
+            if (img.loadFromData(q.value(0).toByteArray()) && img.width() > 0)
+                size = img.width();
+        }
+    }
+    m_cacheTs.insert(file, size);
+    return size;
 }
 
 QString MapTiles::openConn(const QString &file) const
 {
     auto it = m_conn.constFind(file);
     if (it != m_conn.constEnd()) return it.value();
-    const QString name = "mbtiles_" + QString::number(qHash(file), 16);
+    const QString name = "mapcache_" + QString::number(qHash(file), 16);
     if (!QSqlDatabase::contains(name)) {
         QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", name);
         db.setDatabaseName(file);
-        db.setConnectOptions("QSQLITE_OPEN_READONLY");
+        // NOT read-only: a cache that ended up in WAL journal mode is
+        // unreadable to a read-only connection — the tiles pile up invisibly
+        // in the -wal file while the map shows nothing (GoogleMap.db,
+        // 2026-12-03). A normal connection reads WAL fine.
         if (!db.open()) return QString();
+        QSqlQuery(db).exec("PRAGMA busy_timeout = 3000");
+    } else {
+        // A cache db that did not exist on the first try can appear later
+        // (the fetcher creates it): re-open instead of staying dead.
+        QSqlDatabase db = QSqlDatabase::database(name);
+        if (!db.isOpen() && !db.open()) return QString();
     }
     m_conn.insert(file, name);
     return name;
@@ -169,71 +276,33 @@ double MapTiles::latToTileY(double lat, int z)
     return (1.0 - std::asinh(std::tan(r)) / M_PI) / 2.0 * std::pow(2.0, z);
 }
 
-MapTiles::Plan MapTiles::planFor(double minLat, double minLon, double maxLat, double maxLon,
-                                 int maxTilesPerSide) const
-{
-    Plan p;
-    if (m_sets.isEmpty()) return p;
-
-    // Pad a degenerate (single-point) box so there's some context.
-    if (maxLat - minLat < 0.02) { const double c = (minLat + maxLat) / 2; minLat = c - 0.05; maxLat = c + 0.05; }
-    if (maxLon - minLon < 0.02) { const double c = (minLon + maxLon) / 2; minLon = c - 0.05; maxLon = c + 0.05; }
-    const double cLat = (minLat + maxLat) / 2, cLon = (minLon + maxLon) / 2;
-
-    // Prefer the highest-maxzoom tileset whose bounds contain the box centre;
-    // fall back to any that intersects (e.g. the world set).
-    const TileSet *best = nullptr;
-    for (const TileSet &ts : m_sets) {
-        const bool contains = cLon >= ts.minLon && cLon <= ts.maxLon && cLat >= ts.minLat && cLat <= ts.maxLat;
-        if (!contains) continue;
-        if (!best || ts.maxZ > best->maxZ) best = &ts;
-    }
-    if (!best) {
-        for (const TileSet &ts : m_sets) {
-            const bool overlaps = !(maxLon < ts.minLon || minLon > ts.maxLon || maxLat < ts.minLat || minLat > ts.maxLat);
-            if (!overlaps) continue;
-            if (!best || ts.minZ < best->minZ) best = &ts;   // world (low minzoom) covers most
-        }
-    }
-    if (!best) return p;
-
-    // Pick the highest zoom whose tile span fits maxTilesPerSide on each axis.
-    for (int z = best->maxZ; z >= best->minZ; --z) {
-        const int xMin = (int)std::floor(lonToTileX(minLon, z));
-        const int xMax = (int)std::floor(lonToTileX(maxLon, z));
-        const int yMin = (int)std::floor(latToTileY(maxLat, z));   // north → smaller y
-        const int yMax = (int)std::floor(latToTileY(minLat, z));
-        if ((xMax - xMin + 1) <= maxTilesPerSide && (yMax - yMin + 1) <= maxTilesPerSide) {
-            p.ok = true; p.file = best->file; p.z = z;
-            p.xMin = xMin; p.xMax = xMax; p.yMin = yMin; p.yMax = yMax;
-            return p;
-        }
-    }
-    // Didn't fit even at minzoom → use minzoom, clamp to the span anyway.
-    const int z = best->minZ;
-    p.ok = true; p.file = best->file; p.z = z;
-    p.xMin = (int)std::floor(lonToTileX(minLon, z)); p.xMax = (int)std::floor(lonToTileX(maxLon, z));
-    p.yMin = (int)std::floor(latToTileY(maxLat, z)); p.yMax = (int)std::floor(latToTileY(minLat, z));
-    return p;
-}
-
 bool MapTiles::zoomRange(const QString &file, int &minZ, int &maxZ) const
 {
-    for (const TileSet &ts : m_sets)
-        if (ts.file == file) { minZ = ts.minZ; maxZ = ts.maxZ; return true; }
+    for (const CacheSource &s : m_cache)
+        if (s.file == file) { minZ = s.minZ; maxZ = s.maxZ; return true; }
     return false;
+}
+
+QList<int> MapTiles::cachedZooms(const QString &file) const
+{
+    QList<int> out;
+    const QString conn = openConn(file);
+    if (conn.isEmpty()) return out;
+    QSqlQuery q(QSqlDatabase::database(conn));
+    if (q.exec("SELECT DISTINCT z FROM tiles ORDER BY z"))
+        while (q.next()) out << q.value(0).toInt();
+    return out;
 }
 
 QImage MapTiles::tile(const QString &file, int z, int x, int y) const
 {
     const QString conn = openConn(file);
     if (conn.isEmpty()) return QImage();
-    QSqlDatabase db = QSqlDatabase::database(conn);
-    QSqlQuery q(db);
-    q.prepare("SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?");
+    QSqlQuery q(QSqlDatabase::database(conn));
+    q.prepare("SELECT data FROM tiles WHERE z=? AND x=? AND y=?");
     q.addBindValue(z);
     q.addBindValue(x);
-    q.addBindValue((1 << z) - 1 - y);          // XYZ → TMS row flip
+    q.addBindValue(y);
     if (!q.exec() || !q.next()) return QImage();
     QImage img;
     img.loadFromData(q.value(0).toByteArray());
