@@ -105,6 +105,13 @@ void RemoteHead::setIdentity(const QString &call, const QString &grid)
     m_grid = grid;
 }
 
+void RemoteHead::setAllowTx(bool on)
+{
+    if (on == m_allowTx) return;
+    m_allowTx = on;
+    broadcast("caps", QJsonObject{ { "tx", on } });   // tell connected heads live
+}
+
 void RemoteHead::setSnapshotProvider(std::function<QJsonObject()> provider)
 {
     m_snapshot = std::move(provider);
@@ -307,6 +314,7 @@ void RemoteHead::onText(QWebSocket *sock, const QString &text)
             { QStringLiteral("call"),  m_call },
             { QStringLiteral("grid"),  m_grid },
             { QStringLiteral("proto"), kProto },
+            { QStringLiteral("tx"),    m_allowTx },     // may this head transmit?
         });
         if (!c.peer && m_snapshot) {       // a peer exchanges traffic, not GUI state
             QJsonObject snap = m_snapshot();
@@ -325,8 +333,23 @@ void RemoteHead::onText(QWebSocket *sock, const QString &text)
         sendJson(sock, QJsonObject{ { QStringLiteral("t"), QStringLiteral("pong") } });
         return;
     }
-    if (c.peer && (t == QLatin1String("heard") || t == QLatin1String("roster")))
-        emit peerMessage(o);
+    if (c.peer) {
+        if (t == QLatin1String("heard") || t == QLatin1String("roster"))
+            emit peerMessage(o);
+        return;
+    }
+    // A head asking to transmit. Honoured only when the operator has allowed
+    // remote TX; otherwise it is refused with a line the phone can show, and
+    // the radio is never keyed.
+    if (t == QLatin1String("send") || t == QLatin1String("sendmsg")
+        || t == QLatin1String("sendmail") || t == QLatin1String("beacon")) {
+        if (m_allowTx) emit headCommand(o);
+        else sendJson(sock, QJsonObject{
+            { QStringLiteral("t"),   QStringLiteral("denied") },
+            { QStringLiteral("why"), QStringLiteral("tx-off") },
+            { QStringLiteral("say"), QStringLiteral("this station has remote transmit turned off") },
+        });
+    }
 }
 
 void RemoteHead::onGone(QWebSocket *sock)

@@ -59,6 +59,13 @@ public:
     // Peers (the cluster) are NOT heads: they get sendToPeers, never this.
     void broadcast(const QString &type, QJsonObject o);
 
+    // Whether a remote head may transmit (key the radio). Default OFF: a
+    // watcher can never put the station on the air unless the operator allows
+    // it (Station ▸ Remote access…). Advertised to heads in the welcome and,
+    // when it changes, as a "caps" event, so the phone shows/hides its input.
+    void setAllowTx(bool on);
+    bool allowTx() const { return m_allowTx; }
+
     // --- cluster peer link (PLAN-cluster.md) ---
     // A peer is the other Mesh25 instance of this SAME station (same address,
     // the hello proves it). One side connects out; the other just listens.
@@ -72,6 +79,7 @@ signals:
     void clientsChanged();                // connect/disconnect/auth — refresh the dialog
     void peersChanged();                  // the cluster link came up or went down
     void peerMessage(const QJsonObject &o);   // heard/roster from the other instance
+    void headCommand(const QJsonObject &o);   // a head asked to transmit (send/sendmsg)
 
 private slots:
     void onNewConnection();
@@ -93,6 +101,7 @@ private:
     quint16 m_port = kDefaultPort;
     QString m_lastError;
     QString m_call, m_grid;
+    bool m_allowTx = false;
     std::function<QJsonObject()> m_snapshot;
 
     // Outgoing peer link (the side that initiates the cluster).

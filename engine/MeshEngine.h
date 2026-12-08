@@ -267,6 +267,11 @@ private:
         QHash<int, int> missing;        // seq -> requests actually transmitted for it
         QHash<int, qint64> since;       // seq -> when the hole was noticed
         QTimer *timer = nullptr;
+        bool shown = false;             // have we surfaced this stream to the GUI this session?
+        QHash<int, quint32> fp;         // seq -> content fingerprint (send-time+text). A
+                                        // DIFFERENT fingerprint on an already-seen seq means
+                                        // the sender restarted its counter (reboot / reinstall
+                                        // / new device) -> a new epoch, not a duplicate.
     };
     QHash<QString, Stream> m_streams;
     // The receive side of numbered chat survives a restart (battery change,
@@ -274,6 +279,7 @@ private:
     // outage is still detected and asked for. Debounced save on change.
     void loadStreams();
     void saveStreams() const;
+    void purgeLegacyState();            // one-time clean slate on a state-schema upgrade
     void scheduleStreamSave();
     QTimer *m_streamSaveTimer = nullptr;
     // original frames (signature intact) so we can answer a request: "origin|room|day|seq"

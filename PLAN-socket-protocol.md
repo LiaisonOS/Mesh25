@@ -141,9 +141,14 @@ the same slot the Send button does.
    this same port: `heard`/`relay`/`roster` exchange, the dedup rule, one
    SSID on both bands. Bench first (two instances, two KISS ports), then the
    real VHF+UHF pair. Gets its own plan file before code.
-3. **Typing head + WAN.** `send`/`sendmsg` commands through the outbox,
-   port-forward on the station's router, phone on LTE. This is what the
-   Android app needs beyond phase 1.
+3. **Typing head + WAN.** `send` command through the outbox — BUILT
+   2026-12-05 (desktop RemoteHead + Android app). Opt-in: Station ▸ Remote
+   access… ▸ "Let remote heads transmit" (default off), advertised to the
+   head in the welcome `tx` flag and a live `caps` event; a head send while
+   off is `denied`. A remote `send {to,text}` runs through the engine `tx`
+   command = the same outbox/pacing/numbering as the local Send button.
+   `sendmsg` (mesh/urgent) still TODO. WAN = port-forward 25250 on the
+   station's router, phone on LTE (no app change).
 4. **Later, when earned:** TLS (wss://), QR-code pairing, browser head.
 
 ## Tests

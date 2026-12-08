@@ -178,6 +178,7 @@ void MeshEngine::setIdentity(const QString &callsign, int ssid)
     m_ssid = ssid;
     // Routing address: what every mesh/park/delivery comparison uses.
     m_addr = m_ssid ? QString("%1-%2").arg(m_call).arg(m_ssid) : m_call;
+    purgeLegacyState();   // one-time clean slate on a state-schema upgrade (before start() loads)
 }
 
 void MeshEngine::start()
@@ -442,9 +443,9 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
 void MeshEngine::maybePushParked(const QString &fullCall)
 {
     if (!m_parkingEnabled) return;
-    const QString who = baseOf(fullCall);
+    const QString who = fullCall.toUpper();        // EXACT station — SSID is part of the address
     for (const Parked &e : m_parkStore) {
-        if (e.to != who) continue;
+        if (e.to.toUpper() != who) continue;
         if (now() - m_lastPushed.value(e.id, 0) < PUSH_COOLDOWN_MS) continue;  // throttle re-pushes
         rawSend(fullCall, PMAIL_PREFIX + e.id + SEP + e.from + SEP + e.subject + SEP + e.body);
         m_lastPushed.insert(e.id, now());
@@ -668,7 +669,7 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
     if (message.startsWith(PARK_PREFIX) && isMeAddr(toCall)) {
         if (!m_parkingEnabled) return;
         const QStringList p = message.mid(PARK_PREFIX.size()).split(SEP);
-        const QString id = p.value(0), dest = baseOf(p.value(1));
+        const QString id = p.value(0), dest = p.value(1).trimmed().toUpper();  // full addr (SSID kept)
         const QString subject = p.value(2), body = p.mid(3).join(SEP);
         if (!id.isEmpty()) rawSend(fromStr, PACK_PREFIX + id);
         bool dup = false;
@@ -697,10 +698,10 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
     if (message.startsWith(PREQ_PREFIX) && (isMeAddr(toCall) || baseOf(toCall) == MAILBOX_ADDR)) {
         if (!m_parkingEnabled) return;
         const QString wantId = message.mid(PREQ_PREFIX.size());   // empty = all; else one id
-        const QString who = baseOf(fromStr);
+        const QString who = fromStr.toUpper();
         int count = 0;
         for (const auto &e : m_parkStore)
-            if (e.to == who && (wantId.isEmpty() || e.id == wantId)) {
+            if (e.to.toUpper() == who && (wantId.isEmpty() || e.id == wantId)) {
                 rawSend(fromStr, PMAIL_PREFIX + e.id + SEP + e.from + SEP + e.subject + SEP + e.body);
                 m_lastPushed.insert(e.id, now());
                 ++count;
@@ -712,10 +713,10 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
     // from, subject per item) so the recipient can choose one or all.
     if (message.startsWith(PSQ_PREFIX) && (isMeAddr(toCall) || baseOf(toCall) == MAILBOX_ADDR)) {
         if (!m_parkingEnabled) return;
-        const QString who = baseOf(fromStr);
+        const QString who = fromStr.toUpper();
         QStringList items;
         for (const auto &e : m_parkStore)
-            if (e.to == who) items << (e.id + FLD + e.from + FLD + e.subject);
+            if (e.to.toUpper() == who) items << (e.id + FLD + e.from + FLD + e.subject);
         if (!items.isEmpty()) rawSend(fromStr, PSR_PREFIX + items.join(SEP));
         return;
     }
@@ -1426,7 +1427,7 @@ void MeshEngine::command(const QVariantMap &cmd)
             bool dup = false;
             for (const Parked &e : m_parkStore) if (e.id == id) { dup = true; break; }
             if (!dup && !id.isEmpty()) {
-                m_parkStore.append({ id, m_addr, to, subject, body, now() });   // from = us
+                m_parkStore.append({ id, m_addr, to, subject, body, now() });   // full addr (SSID kept); from = us
                 saveParked();
                 m_parkingEnabled = true;   // so we serve/push it (but we do NOT announce)
                 emitEvent("park-mode", {{"enabled", true}, {"holding", m_parkStore.size()},
@@ -2078,6 +2079,36 @@ static QString streamsFilePath(const QString &call)
     return dir + "/streams-" + call + ".txt";
 }
 
+// Engine state-schema version. Bump it when a persisted format changes in a way
+// that must NOT carry across an upgrade. v2 (2026-12-06): chat dedup became
+// content-addressed — streams-*.txt entries gained ":fingerprint", and the old
+// fingerprint-less entries are purged on first run so reset-detection starts
+// from a clean slate on every station, in any rollout order. The counter file
+// (seq-*) is deliberately NOT purged: it is live state the fix relies on, not
+// legacy — wiping it mid-rollout would re-create the very bug we fixed.
+static const int STATE_VERSION = 2;
+static QString stateVerFilePath()
+{
+    return QDir::homePath() + "/.local/share/liaisonos/mesh25/statever.txt";
+}
+
+void MeshEngine::purgeLegacyState()
+{
+    int have = 0;
+    QFile vf(stateVerFilePath());
+    if (vf.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        have = QString::fromUtf8(vf.readAll()).trimmed().toInt();
+        vf.close();
+    }
+    if (have >= STATE_VERSION) return;             // already clean; run once per upgrade
+    QFile::remove(streamsFilePath(m_addr));        // drop the legacy dedup file (safe: refilled)
+    QDir().mkpath(QFileInfo(stateVerFilePath()).absolutePath());
+    if (vf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        vf.write(QByteArray::number(STATE_VERSION));
+        vf.close();
+    }
+}
+
 void MeshEngine::saveStreams() const
 {
     QDir().mkpath(QFileInfo(streamsFilePath(m_addr)).absolutePath());
@@ -2089,8 +2120,12 @@ void MeshEngine::saveStreams() const
         if (s.day != today || s.baseline == 0) continue;
         QList<int> got(s.got.cbegin(), s.got.cend());
         std::sort(got.begin(), got.end());
-        QStringList nums;
-        for (int v : got) nums << QString::number(v);
+        QStringList nums;                          // each entry "seq" or "seq:fingerprint"
+        for (int v : got) {
+            const quint32 f = s.fp.value(v, 0);
+            nums << (f ? QString::number(v) + ':' + QString::number(f)
+                       : QString::number(v));
+        }
         f.write((QStringList{ s.origin, s.room, s.day, s.channel, s.kind,
                               QString::number(s.baseline), QString::number(s.highest),
                               nums.join(',') }.join('|') + "\n").toUtf8());
@@ -2112,8 +2147,12 @@ void MeshEngine::loadStreams()
         s.origin = p[0]; s.room = p[1]; s.day = p[2];
         s.channel = p[3]; s.kind = p[4];
         s.baseline = p[5].toInt(); s.highest = p[6].toInt();
-        for (const QString &n : p[7].split(',', Qt::SkipEmptyParts))
-            s.got.insert(n.toInt());
+        for (const QString &n : p[7].split(',', Qt::SkipEmptyParts)) {
+            const int c = n.indexOf(':');         // "seq" (old files) or "seq:fingerprint"
+            const int seq = (c < 0 ? n : n.left(c)).toInt();
+            s.got.insert(seq);
+            if (c >= 0) s.fp.insert(seq, n.mid(c + 1).toUInt());   // fingerprint survives restart
+        }
         // The holes come back as holes — including the ones the outage made.
         int holes = 0;
         for (int v = s.baseline + 1; v < s.highest && holes < 50; ++v)
@@ -2368,6 +2407,9 @@ void MeshEngine::handleChat(const QString &fromStr, const QString &toCall, const
         planRoomRelay(mkey, h.room, info, h.origin);
 
     Stream &s = m_streams[skey];
+    // Content fingerprint of THIS message: send-time + text. Two genuinely
+    // different messages won't share both; a replay reproduces both exactly.
+    const quint32 fp = quint32(qHash(QString::number(h.sentMs) + QStringLiteral("\x1f") + h.text));
     bool late = false;
     if (s.baseline == 0) {                     // first number heard from this station
         s.origin  = h.origin;
@@ -2377,7 +2419,39 @@ void MeshEngine::handleChat(const QString &fromStr, const QString &toCall, const
         s.channel = dm ? baseOf(h.origin) : h.room;
         s.baseline = s.highest = h.seq;
     } else if (s.got.contains(h.seq)) {
-        return;                                // duplicate: we already have it
+        // CONTENT-ADDRESSED DEDUP / RESET DETECTION. Every message we accept is
+        // fingerprinted (send-time + text). When a seq we already hold turns up
+        // again we compare fingerprints:
+        //   SAME     -> a true RF duplicate or a gap re-fill: drop it.
+        //   DIFFERENT-> that station restarted its counter (reboot / reinstall /
+        //               new device): a brand-new message is reusing an old
+        //               number. Start a fresh epoch here and show it. PERIOD.
+        // No clocks, no "was it direct" guess — the content itself decides.
+        // A seq reloaded from the streams file across OUR OWN restart may carry
+        // no stored fingerprint; then we can't compare, so we treat it as a
+        // duplicate (never a false reset).
+        const auto fit = s.fp.constFind(h.seq);
+        if (fit != s.fp.constEnd() && fit.value() != fp) {
+            s.got.clear(); s.fp.clear(); s.missing.clear(); s.since.clear();
+            if (s.timer) s.timer->stop();
+            s.baseline = s.highest = h.seq;
+            // fall through to the display code below (do NOT return)
+        } else {
+            // Genuine duplicate: we already logged this sequence. But if the GUI
+            // lost its room/tab (e.g. a restart — tabs aren't persisted, the seq
+            // memory is), surface it ONCE this session so the room comes back.
+            if (!s.shown) {
+                s.shown = true;
+                const QString ch  = dm ? baseOf(h.origin) : h.room;
+                const QString vdup = (baseOf(fromStr) == baseOf(h.origin) && ssidOf(fromStr) == ssidOf(h.origin))
+                                     ? QString() : fromStr;
+                emitEvent("rx", {{"from", h.origin}, {"to", toCall}, {"channel", ch},
+                          {"kind", dm ? "dm" : "room"}, {"message", h.text}, {"verification", verification},
+                          {"seq", h.seq}, {"day", h.day}, {"late", true}, {"via", vdup},
+                          {"sent", h.sentMs}});
+            }
+            return;                            // already have it: don't re-count
+        }
     } else if (h.seq < s.baseline) {
         late = true;                           // from before we listened: an SMA resend
         s.baseline = h.seq;
@@ -2391,6 +2465,8 @@ void MeshEngine::handleChat(const QString &fromStr, const QString &toCall, const
     }
     Stream &st = m_streams[skey];
     st.got.insert(h.seq);
+    st.fp.insert(h.seq, fp);                   // remember this seq's content fingerprint
+    st.shown = true;                           // surfaced to the GUI this session
     st.missing.remove(h.seq);
     st.since.remove(h.seq);
     if (st.missing.isEmpty() && st.timer) st.timer->stop();

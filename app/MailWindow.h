@@ -52,6 +52,15 @@ public:
     void setRelayStations(const QStringList &calls) { m_relayStations = calls; }
     void setParkItems(const QJsonArray &items);        // mail we're holding for others
     void showParkFolder();                             // switch to the Park folder
+    // The folders as JSON, for a remote head to read the mailbox over the wire.
+    QJsonArray inboxJson() const;
+    QJsonArray sentJson() const;
+    QJsonArray parkJson() const;
+    // Compose + send from a remote head: files a Sent item and transmits it
+    // through the same path (and retry) as the Compose window's Send button.
+    void composeAndSend(const QString &to, const QString &subject, const QString &body,
+                        bool viaMesh = false, const QString &relayVia = QString(),
+                        const QString &parkHost = QString());
 
 signals:
     // id lets the sender match the ACK back to this message and retry it.
@@ -62,8 +71,10 @@ signals:
                        const QString &subject, const QString &body,
                        bool viaMesh, const QString &relayVia, const QString &parkHost);
     void unreadChanged(int n);
+    void changed();                             // any folder changed (for remote-head sync)
     void purgeRequested(const QString &id);     // drop a held (Park) message
     void sendHeldRequested(const QString &id);  // force-deliver a held (Park) message now
+    void checkParkedRequested();                // "any station holding my mail, send it"
 
 private slots:
     void showInbox();

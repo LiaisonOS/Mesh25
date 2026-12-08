@@ -287,6 +287,9 @@ private:
     // We know call hears US directly: the learned link us -> call is
     // confirmed (hearing call only proves call -> us; links can be one-way).
     bool directConfirmed(const QString &call) const;
+    // We hear call directly (a direct link exists, confirmed or assumed) — used
+    // to prefer a direct DM reply over a relay a cluster may have advertised.
+    bool directReachable(const QString &call) const;
     // A DM line we sent: ⏳ / ✓ delivered / ↻ resent n/3 / ✗ not delivered.
     void setDmStatus(const QString &channel, const QString &day, int seq, const QString &status);
     void sendDmVia(const QString &target, const QString &via, const QString &text);
@@ -353,11 +356,13 @@ private:
     // a bench websocat watches this station over LAN or WAN. Watch-only.
     RemoteHead  *m_remote = nullptr;
     QTimer      *m_remoteRoster = nullptr;      // debounce full-roster pushes
+    QTimer      *m_remoteMail = nullptr;        // debounce mailbox pushes to heads
+    void         remoteMailSyncSoon();          // the mailbox changed → push it (debounced)
     int          m_clusterBridged = 0;          // frames this instance put on air for the peer
     QLabel      *m_clusterStatusLbl = nullptr;  // live labels while the dialog is open
     QLabel      *m_clusterCountLbl  = nullptr;
     void         refreshClusterLabels();
-    QJsonObject  remoteSnapshot() const;        // everything a head needs on connect
+    QJsonObject  remoteSnapshot();              // everything a head needs on connect (lazily opens the mailbox)
     QJsonArray   remoteStationsJson() const;    // roster + gossip-only stations
     void         remoteRosterSoon();            // roster changed → push it (debounced)
 

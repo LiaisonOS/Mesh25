@@ -288,6 +288,35 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     // no event can slip past it; it listens only if the operator turned it on.
     m_remote = new RemoteHead(this);
     m_remote->setSnapshotProvider([this]() { return remoteSnapshot(); });
+    m_remote->setAllowTx(QSettings().value("remote/allowtx", false).toBool());
+    // A remote head asked to transmit: run it through the SAME path as the
+    // local Send button — the engine's outbox/pacing/numbering, no fast lane.
+    connect(m_remote, &RemoteHead::headCommand, this, [this](const QJsonObject &o) {
+        const QString t = o.value("t").toString();
+        if (t == "send") {
+            const QString to = o.value("to").toString();
+            const QString text = o.value("text").toString();
+            if (to.isEmpty() || text.isEmpty()) return;
+            QJsonObject c{ {"type", "tx"}, {"to", to}, {"text", text} };
+            if (o.contains("via")) c.insert("via", o.value("via"));
+            engineCommand(c);
+            // The line already appears in the room as ours (engine tx event).
+        } else if (t == "sendmail") {
+            const QString to = o.value("to").toString();
+            if (to.isEmpty()) return;
+            // Through the same path as the Compose window: filed in Sent,
+            // transmitted, retried, ACK-tracked — all mirrored back to the head.
+            mailbox()->composeAndSend(to, o.value("subject").toString(),
+                                      o.value("body").toString(),
+                                      o.value("mesh").toBool(),
+                                      o.value("via").toString(),
+                                      o.value("parkHost").toString());
+        } else if (t == "beacon") {
+            // Same as the operator pressing Beacon now (Ctrl+B): one immediate
+            // beacon carrying this station's own grid/text, on air for real.
+            beaconNow();
+        }
+    });
     m_remoteRoster = new QTimer(this);
     m_remoteRoster->setSingleShot(true);
     m_remoteRoster->setInterval(400);     // beacons arrive in bursts: one push
@@ -777,12 +806,15 @@ QJsonArray MainWindow::remoteStationsJson() const
 // Everything a head needs the moment it signs in: who we are, the channel
 // state, the roster, and the last 50 lines of every open tab — enough to walk
 // in on a conversation. After this, live events keep it current.
-QJsonObject MainWindow::remoteSnapshot() const
+QJsonObject MainWindow::remoteSnapshot()
 {
     QJsonObject snap;
     snap.insert("proto", RemoteHead::kProto);
     snap.insert("me", m_me);
     snap.insert("grid", myGrid());
+    snap.insert("mail", mailbox()->inboxJson());    // the station's inbox, to read remotely
+    snap.insert("sent", mailbox()->sentJson());
+    snap.insert("park", mailbox()->parkJson());
     double la = 0, lo = 0;
     if (myLatLon(la, lo)) { snap.insert("lat", la); snap.insert("lon", lo); }
     snap.insert("busy", QJsonObject{ { "state", m_paceState }, { "waiting", m_waiting } });
@@ -822,6 +854,27 @@ void MainWindow::remoteRosterSoon()
     if (m_remoteRoster) m_remoteRoster->start();
 }
 
+// The mailbox changed (new mail, a delivery ACK, a retry, a park update):
+// push the whole mailbox to the heads, debounced. Mail changes are rare, so
+// a full push keeps the phone trivial — replace three lists, no delta logic.
+void MainWindow::remoteMailSyncSoon()
+{
+    if (!m_remote) return;
+    if (!m_remoteMail) {
+        m_remoteMail = new QTimer(this);
+        m_remoteMail->setSingleShot(true);
+        m_remoteMail->setInterval(500);
+        connect(m_remoteMail, &QTimer::timeout, this, [this]() {
+            if (!m_mail) return;
+            m_remote->broadcast("mailsync", QJsonObject{
+                { "inbox", m_mail->inboxJson() },
+                { "sent",  m_mail->sentJson() },
+                { "park",  m_mail->parkJson() } });
+        });
+    }
+    if (!m_remoteMail->isActive()) m_remoteMail->start();
+}
+
 void MainWindow::openRemoteAccess()
 {
     QSettings s;
@@ -841,6 +894,14 @@ void MainWindow::openRemoteAccess()
     QCheckBox *on = new QCheckBox("Allow remote heads (listen on the network)", &dlg);
     on->setChecked(m_remote->isListening());
     lay->addWidget(on);
+
+    QCheckBox *tx = new QCheckBox("Let remote heads transmit (key the radio)", &dlg);
+    tx->setChecked(m_remote->allowTx());
+    lay->addWidget(tx);
+    connect(tx, &QCheckBox::toggled, &dlg, [this](bool v) {
+        QSettings().setValue("remote/allowtx", v);
+        m_remote->setAllowTx(v);
+    });
 
     QFormLayout *form = new QFormLayout();
     QSpinBox *port = new QSpinBox(&dlg);
@@ -1715,6 +1776,7 @@ MailWindow *MainWindow::mailbox()
         m_mail = new MailWindow(m_me, nullptr);
         WindowMemory::attach(m_mail, "mail");
         m_mail->setAttribute(Qt::WA_QuitOnClose, false);
+        connect(m_mail, &MailWindow::changed, this, &MainWindow::remoteMailSyncSoon);
         connect(m_mail, &MailWindow::sendRequested, this,
                 [this](const QString &to, const QString &id,
                        const QString &subject, const QString &body,
@@ -1750,6 +1812,12 @@ MailWindow *MainWindow::mailbox()
             QJsonObject cmd; cmd.insert("type", "park-send"); cmd.insert("id", id);
             engineCommand(cmd);
             setStatus("📤 Sending the held message now…", "#6cb6ff");
+        });
+        // "Check parked" -> broadcast "any station holding my mail, send it".
+        connect(m_mail, &MailWindow::checkParkedRequested, this, [this] {
+            QJsonObject cmd; cmd.insert("type", "park-request");
+            engineCommand(cmd);
+            setStatus("📨 Asking for any parked mail…", "#6cb6ff");
         });
         m_mail->setStyleSheet(companionStyle());   // match the current Dark/Light theme
     }
@@ -2637,6 +2705,8 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
                                o.value("body").toString(),
                                o.value("verification").toString(),
                                (qint64) o.value("ts").toDouble(), parkedVia);
+        // addIncoming() → save() → MailWindow::changed() → remoteMailSyncSoon(),
+        // so the head's inbox updates from the full mailsync; no per-item push.
         markHeard(from);
         setStatus(parkedVia.isEmpty()
                       ? QString("✉ New mail from %1 — Ctrl+M to open").arg(from)
@@ -2992,8 +3062,14 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
     else if (type == "rx") {
         const QString from    = o.value("from").toString();
         const QString msg     = o.value("message").toString();
-        const QString channel = o.value("channel").toString();
         const QString kind    = o.value("kind").toString();
+        // DM: key the tab by the FULL peer address (with SSID), not the base
+        // call the engine groups DMs under. Replying to the base ("VA2OPS")
+        // finds no such station and floods to the mesh; replying to the full
+        // address ("VA2OPS-7") resolves to a direct hop when we hear it — the
+        // fix for a cluster re-advertising a directly-heard station.
+        const QString channel = (kind == "dm" && !from.isEmpty())
+                                ? from : o.value("channel").toString();
         const QString v       = o.value("verification").toString();
         const QString display = (kind == "dm") ? from : roomDisplay(channel);
         ensureTab(channel, display, /*closable=*/ !m_defaultCodes.contains(channel));
@@ -3009,7 +3085,13 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString via = o.value("via").toString();     // a resend relayed by another station
         if (!via.isEmpty()) {
             meta += " · via " + via;
-            if (kind == "dm" && !directConfirmed(from)) setTabRelay(from, via);   // answer back through it
+            // Only pin the relay if we do NOT hear this station directly. If we
+            // do (e.g. a cluster bridged a copy but the author is our direct
+            // neighbour), reply direct and drop any stale relay.
+            if (kind == "dm") {
+                if (directReachable(from)) { if (m_tabRelay.contains(from)) setTabRelay(from, QString()); }
+                else                       setTabRelay(from, via);
+            }
         }
         else if (kind == "dm") {
             meta += " · direct";                           // say it: direct or via a relay
@@ -3372,6 +3454,17 @@ bool MainWindow::directConfirmed(const QString &call) const
     bool ok = false, conf = false;
     const QStringList via = m_engine->routeTo(call, &ok, &conf);
     return ok && conf && via.isEmpty();
+}
+
+// We hear this station directly (a direct link exists — confirmed OR assumed).
+// Weaker than directConfirmed: enough to prefer a direct reply over a relay,
+// so a cluster bridging the station can't hijack the reply path into the mesh.
+bool MainWindow::directReachable(const QString &call) const
+{
+    if (!m_engine || call.isEmpty()) return false;
+    bool ok = false, conf = false;
+    const QStringList via = m_engine->routeTo(call, &ok, &conf);
+    return ok && via.isEmpty();
 }
 
 void MainWindow::setTabRelay(const QString &call, const QString &via)

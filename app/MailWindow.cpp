@@ -63,6 +63,8 @@ MailWindow::MailWindow(const QString &myCall, QWidget *parent)
     m_parkBtn->setToolTip("Mail you're holding for other stations until they pick it up");
     m_inboxBtn->setCheckable(true); m_sentBtn->setCheckable(true); m_parkBtn->setCheckable(true);
     m_inboxBtn->setChecked(true);
+    QPushButton *checkParkedBtn = new QPushButton("Check parked", this);
+    checkParkedBtn->setToolTip("Ask any mailbox station to send mail it is holding for us");
     QPushButton *composeBtn = new QPushButton("Compose…", this);
     m_replyBtn = new QPushButton("Reply", this);
     m_retryBtn = new QPushButton("Retry", this);
@@ -73,6 +75,7 @@ MailWindow::MailWindow(const QString &myCall, QWidget *parent)
     bar->addWidget(m_sentBtn);
     bar->addWidget(m_parkBtn);
     bar->addStretch(1);
+    bar->addWidget(checkParkedBtn);
     bar->addWidget(composeBtn);
     bar->addWidget(m_replyBtn);
     bar->addWidget(m_retryBtn);
@@ -89,6 +92,7 @@ MailWindow::MailWindow(const QString &myCall, QWidget *parent)
     connect(m_inboxBtn,  &QPushButton::clicked, this, &MailWindow::showInbox);
     connect(m_sentBtn,   &QPushButton::clicked, this, &MailWindow::showSent);
     connect(m_parkBtn,   &QPushButton::clicked, this, &MailWindow::showPark);
+    connect(checkParkedBtn, &QPushButton::clicked, this, [this]{ emit checkParkedRequested(); });
     connect(composeBtn,  &QPushButton::clicked, this, &MailWindow::onCompose);
     connect(m_replyBtn,  &QPushButton::clicked, this, &MailWindow::onReply);
     connect(m_retryBtn,  &QPushButton::clicked, this, &MailWindow::onRetry);
@@ -201,6 +205,7 @@ void MailWindow::save()
         f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
         f.close();
     }
+    emit changed();     // a remote head mirrors the mailbox from this
 }
 
 int MailWindow::unreadCount() const
@@ -208,6 +213,61 @@ int MailWindow::unreadCount() const
     int n = 0;
     for (const Mail &m : m_inbox) if (!m.read) ++n;
     return n;
+}
+
+QJsonArray MailWindow::inboxJson() const
+{
+    QJsonArray arr;
+    for (const Mail &m : m_inbox)
+        arr.append(QJsonObject{
+            { "from", m.peer }, { "subject", m.subject }, { "body", m.body },
+            { "ts", (double) m.ts }, { "read", m.read }, { "via", m.via },
+            { "verification", m.verification },
+        });
+    return arr;
+}
+
+QJsonArray MailWindow::sentJson() const
+{
+    QJsonArray arr;
+    for (const Mail &m : m_sent)
+        arr.append(QJsonObject{
+            { "to", m.peer }, { "id", m.id }, { "subject", m.subject }, { "body", m.body },
+            { "ts", (double) m.ts }, { "acked", m.acked }, { "attempts", m.attempts },
+            { "mesh", m.mesh }, { "via", m.via }, { "parkHost", m.parkHost },
+        });
+    return arr;
+}
+
+QJsonArray MailWindow::parkJson() const
+{
+    QJsonArray arr;
+    for (const Mail &m : m_park)
+        arr.append(QJsonObject{
+            { "to", m.peer }, { "from", m.from }, { "id", m.id },
+            { "subject", m.subject }, { "body", m.body }, { "ts", (double) m.ts },
+        });
+    return arr;
+}
+
+void MailWindow::composeAndSend(const QString &to, const QString &subject, const QString &body,
+                                bool viaMesh, const QString &relayVia, const QString &parkHost)
+{
+    if (to.trimmed().isEmpty()) return;
+    Mail m;
+    m.peer = to.trimmed().toUpper();
+    m.id = newId();
+    m.subject = subject.left(kSubjectMax);
+    m.body = body.left(kBodyMax);
+    m.mesh = viaMesh;
+    m.via = relayVia;
+    m.parkHost = parkHost;
+    m.ts = QDateTime::currentMSecsSinceEpoch();
+    m.attempts = 0;
+    m_sent.prepend(m);
+    transmit(m_sent.first());        // emits sendRequested (→ on the air) + bumps attempts
+    save();
+    if (m_folder == FSent) refresh();
 }
 
 void MailWindow::addIncoming(const QString &from, const QString &subject, const QString &body,
@@ -497,6 +557,7 @@ void MailWindow::setParkItems(const QJsonArray &items)
     }
     if (m_folder == FPark) refresh();
     else m_parkBtn->setText(m_park.isEmpty() ? "📦 Park" : QString("📦 Park (%1)").arg(m_park.size()));
+    emit changed();     // park folder changed → mirror to a remote head
 }
 
 void MailWindow::onCompose() { openCompose(QString()); }
