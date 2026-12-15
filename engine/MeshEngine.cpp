@@ -10,6 +10,7 @@
 #include "KissTnc.h"
 #include "Keystore.h"
 #include "Packet.h"
+#include "Aprs.h"
 #include "Crypto.h"
 #include <QTimer>
 #include <QRandomGenerator>
@@ -83,6 +84,14 @@ static const QString QRT_ADDR     = QStringLiteral("QRT");
 // time: <run><SEP><n><SEP><of><SEP><position "lat,lon" or grid>.
 static const QString RANGE_ADDR   = QStringLiteral("RANGE");
 static const QString RT_PREFIX    = QStringLiteral("\001RT\001");
+// SAR objects (evidence markers on the map), broadcast like beacons:
+//   OBJ  <id><SEP><ts ms><SEP><lat;lon><SEP><category><SEP><type><SEP><foundBy><SEP><notes>
+//   OBJD <id><SEP><ts ms>        a delete — kept as a tombstone, never resurrected
+static const QString OBJ_ADDR     = QStringLiteral("OBJ");
+static const QString OBJ_PREFIX   = QStringLiteral("\001OBJ\001");
+static const QString OBJD_PREFIX  = QStringLiteral("\001OBJD\001");
+static const qint64  OBJ_TOMB_KEEP_MS = 14LL * 24 * 3600 * 1000;
+static const qint64  OBJ_FRESH_MS = 60 * 1000;     // just sent: skip the re-announce round
 static const QString QRT_PREFIX   = QStringLiteral("\001QRT\001");   // <room>:<MMDD>:<last>,...
 static const int REQ_DELAY_MIN = 2000, REQ_DELAY_MAX = 8000;        // first ask after a gap
 static const int REQ_URGENT_MIN = 1000, REQ_URGENT_MAX = 3000;      // gap seen in a QRT
@@ -197,6 +206,8 @@ void MeshEngine::start()
     loadParked();
     loadSeq();
     loadStreams();   // the battery-change memory: today's heard numbers return
+    loadObjects();   // SAR objects survive a restart; the GUI gets them below
+    emitObjects();
 
     m_allowMs = ALLOW_MAX;
     m_maxFrame = BUNDLE_MAX_INFO;
@@ -369,13 +380,11 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
     // Drill: transmitted directly by a station we play deaf to -> never heard.
     if (isDeafTo(source)) return;
 #endif
-    // A station our last beacon did not list: tell the net soon (who we hear
-    // is how others learn routes and who needs a room relay) - at most one
-    // early beacon every 2 min, after a random pause.
-    // Within 2 min of our last beacon the early one is postponed to the end of
-    // those 2 min, never dropped (else the station waits a whole interval).
-    nudgeBeacon(source);
-    m_heard.insert(source.toUpper(), now());
+    // Channel measurement counts EVERY frame heard (APRS included — its
+    // airtime is real), but the mesh bookkeeping (heard list, beacon
+    // neighbours, route gossip, early-beacon nudge) waits until the frame
+    // proves to be Mesh25: an APRS HT on our frequency can never relay a
+    // Mesh25 line, so it must never look like a neighbour (PLAN-aprs step 0).
     m_lastHeardTs = now();
     m_rxTimes.append(m_lastHeardTs);
     channelLoad();                                   // trims the window
@@ -405,8 +414,18 @@ void MeshEngine::onFrame(const QString &source, const QString &dest,
                 requestKey(signer);
         }
     } catch (...) {
-        return;   // not a Mesh25 packet / corrupt — ignore
+        // Not a Mesh25 packet. With APRS interop on it may be an HT on our
+        // frequency — decoded and surfaced as events, never into the mesh.
+        if (m_aprsOn) handleAprs(source, dest, info);
+        return;
     }
+    // Only now is the frame known to be Mesh25: the source joins the heard
+    // list and may earn an early beacon (who we hear is how others learn
+    // routes and who needs a room relay) — at most one early beacon every
+    // 2 min, after a random pause; within 2 min of our last beacon it is
+    // postponed to the end of those 2 min, never dropped.
+    nudgeBeacon(source);
+    m_heard.insert(source.toUpper(), now());
 #ifdef MESH25_DRILL
     // Stress tests: a share of incoming chat lines (originals and resends) is
     // thrown away on top of real RF losses - set by the stress scenario
@@ -819,8 +838,19 @@ void MeshEngine::processMessage(const QString &fromStr, const QString &toCall,
             hl.calls << n.trimmed().toUpper();
             noteLink(n, fromStr);
         }
-        emitEvent("beacon", {{"from", fromStr}, {"grid", grid}, {"text", text},
+        // "pos" = the sender's precise "lat;lon" (field 5) when the beacon
+        // carried one. The GUI shows THE POSITION THE STATION SENT — without
+        // it, every display fell back to the coarse grid while the map (fed
+        // by learnGrid above) sat at the true spot: two different answers.
+        emitEvent("beacon", {{"from", fromStr}, {"grid", grid}, {"pos", precisePos},
+                  {"text", text},
                   {"neighbors", neighbors}, {"verification", verification}});
+        return;
+    }
+
+    // --- SAR objects (evidence markers shared on the air) ---
+    if (baseOf(toCall) == OBJ_ADDR) {
+        handleObject(fromStr, message, info);
         return;
     }
 
@@ -1204,6 +1234,33 @@ void MeshEngine::command(const QVariantMap &cmd)
 {
     const QString type = cmd.value("type").toString();
 
+    // --- APRS interop switch + outgoing APRS message (PLAN-aprs.md) ---
+    if (type == "aprs") {
+        m_aprsOn = cmd.value("on").toBool();
+        if (!m_aprsOn) { m_aprsOut.clear(); if (m_aprsTimer) m_aprsTimer->stop(); }
+        emitEvent("aprs-state", {{"on", m_aprsOn}});
+        return;
+    }
+    if (type == "aprs-msg") {
+        const QString to   = cmd.value("to").toString().trimmed().toUpper();
+        const QString text = cmd.value("text").toString().trimmed();
+        if (!m_aprsOn || to.isEmpty() || text.isEmpty()) {
+            emitEvent("aprs-msg-failed", {{"to", to}, {"why",
+                m_aprsOn ? "empty address or text" : "APRS interop is off"}});
+            return;
+        }
+        const QString id = QString("%1").arg(++m_aprsSeq % 100, 2, 10, QLatin1Char('0'));
+        m_aprsOut.append(AprsOut{ to, text, id, 0, 0 });
+        if (!m_aprsTimer) {
+            m_aprsTimer = new QTimer(this);
+            m_aprsTimer->setInterval(5000);
+            connect(m_aprsTimer, &QTimer::timeout, this, &MeshEngine::aprsTick);
+        }
+        if (!m_aprsTimer->isActive()) m_aprsTimer->start();
+        aprsTick();                                  // first try leaves now
+        return;
+    }
+
     if (type == "tx") {
         const QString to = cmd.value("to").toString().isEmpty() ? "CQ" : cmd.value("to").toString();
         // A DM reached through a relay: the GUI says which one ("via"); empty = direct.
@@ -1349,6 +1406,45 @@ void MeshEngine::command(const QVariantMap &cmd)
         sendPaced(RANGE_ADDR, RT_PREFIX + QStringList{ run, QString::number(n), QString::number(of), pos }.join(SEP), false);
         emitEvent("range-sent", {{"run", run}, {"n", n}, {"of", of}, {"pos", pos}});
     }
+    else if (type == "object-add") {         // SAR object placed by the operator
+        static const QRegularExpression ctrl("[\\x00-\\x1f]");
+        SarObj o;
+        // A caller may supply its own DETERMINISTIC id (the ATAK bridge hashes the
+        // marker into one) so a replayed marker is idempotent: already known or
+        // tombstoned → silently nothing, no duplicate, no error.
+        o.id       = cmd.value("id").toString().remove(ctrl).trimmed().left(32);
+        if (o.id.isEmpty()) o.id = randId(m_addr + "-o");
+        else if (m_objects.contains(o.id) || m_objTombs.contains(o.id)) return;
+        o.category = cmd.value("category").toString().remove(ctrl).trimmed().left(24);
+        // "objtype": the command's own selector already uses the "type" key.
+        o.type     = cmd.value("objtype").toString().remove(ctrl).trimmed().left(24);
+        o.notes    = cmd.value("notes").toString().remove(ctrl).trimmed().left(120);
+        o.lat      = cmd.value("lat").toDouble();
+        o.lon      = cmd.value("lon").toDouble();
+        // The finder may be someone behind this station (an ATAK user placing a
+        // marker through the bridge): a label on the wire, default = us.
+        o.foundBy  = cmd.value("foundBy").toString().remove(ctrl).trimmed().toUpper().left(16);
+        if (o.foundBy.isEmpty()) o.foundBy = m_addr;
+        o.mine     = true;                   // placed HERE → we own the re-announce
+        o.ts       = now();
+        if (o.type.isEmpty() || (o.lat == 0.0 && o.lon == 0.0)) {
+            emitEvent("error", {{"error", "object-add: need a type and a position"}});
+            return;
+        }
+        m_objects.insert(o.id, o);
+        saveObjects();
+        emitObjects();
+        txObject(o);
+    }
+    else if (type == "object-del") {         // delete net-wide (tombstone)
+        const QString id = cmd.value("id").toString();
+        if (id.isEmpty() || m_objTombs.contains(id)) return;
+        m_objects.remove(id);
+        m_objTombs.insert(id, now());
+        saveObjects();
+        emitObjects();
+        sendPaced(OBJ_ADDR, OBJD_PREFIX + id + SEP + QString::number(now()), false);
+    }
     else if (type == "trace") {              // traceroute: the way there and back
         const QString target = cmd.value("target").toString().trimmed().toUpper();
         if (target.isEmpty() || target == m_addr) { emitEvent("error", {{"error", "trace: need a target"}}); return; }
@@ -1402,6 +1498,13 @@ void MeshEngine::command(const QVariantMap &cmd)
             if (cmd.contains("grid")) m_beaconGrid = cmd.value("grid").toString();
             if (cmd.contains("pos"))  m_beaconPos  = cmd.value("pos").toString();
             sendBeacon();
+            // A beacon just went out, whoever asked for it (move check, Beacon
+            // now): the periodic clock measures time SINCE THE LAST BEACON —
+            // it is the STATIC clock. Restart it, so it fires only after a
+            // full quiet interval; it must never stack mid-move with the
+            // smart move-beacons.
+            if (m_beaconEnabled && m_beaconTimer)
+                scheduleBeacon(m_beaconGpsTime ? beaconSlotDelayMs() : beaconIntervalMs());
         }
     }
     else if (type == "parking") {
@@ -1646,6 +1749,7 @@ void MeshEngine::sendBeacon()
     m_lastBeaconTs = n;
     m_lastBeaconNeigh = QSet<QString>(neigh.begin(), neigh.end());
     emitEvent("beacon-sent", {{"text", comment}, {"grid", grid}, {"neighbors", neigh}});
+    announceOwnObject();   // one own SAR object per beacon cycle (late joiners)
 }
 void MeshEngine::nudgeBeacon(const QString &call)
 {
@@ -1984,6 +2088,158 @@ void MeshEngine::scheduleParkAnnounce()
     }
     m_parkAnnounceTimer->stop();
     if (m_parkingEnabled) m_parkAnnounceTimer->start((int)PARK_ANNOUNCE_MS);
+}
+
+// ---- SAR objects -------------------------------------------------------------
+// Operator-placed evidence markers (the LiaisonSAR catalog): placed once on the
+// map, broadcast to OBJ, stored by every station that hears them, re-announced
+// by their FINDER one per beacon cycle, passed on once by a station in relay
+// position, and deleted net-wide with a tombstone.
+static QString objFilePath()
+{
+    return QDir::homePath() + "/.local/share/liaisonos/mesh25/objects.txt";
+}
+void MeshEngine::loadObjects()
+{
+    m_objects.clear();
+    m_objTombs.clear();
+    QFile f(objFilePath());
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+    const qint64 tombCut = now() - OBJ_TOMB_KEEP_MS;
+    while (!f.atEnd()) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (line.startsWith('!')) {                  // tombstone: !id<SEP>ts
+            const QString id = line.mid(1).section(SEP, 0, 0);
+            const qint64 ts  = line.mid(1).section(SEP, 1, 1).toLongLong();
+            if (!id.isEmpty() && ts >= tombCut) m_objTombs.insert(id, ts);
+            continue;
+        }
+        const bool mine = line.startsWith('*');      // '*' = placed at this station
+        const QStringList p = (mine ? line.mid(1) : line).split(SEP);
+        if (p.size() < 7) continue;
+        SarObj o;
+        o.id = p[0];              o.ts  = p[1].toLongLong();
+        o.lat = p[2].toDouble();  o.lon = p[3].toDouble();
+        o.category = p[4];        o.type = p[5];     o.foundBy = p[6];
+        o.notes = p.mid(7).join(SEP);
+        o.mine = mine;
+        if (!o.id.isEmpty()) m_objects.insert(o.id, o);
+    }
+}
+void MeshEngine::saveObjects() const
+{
+    QDir().mkpath(QFileInfo(objFilePath()).absolutePath());
+    QFile f(objFilePath());
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return;
+    for (const SarObj &o : m_objects) {
+        const QString line = QStringList{ o.id, QString::number(o.ts),
+            QString::number(o.lat, 'f', 5), QString::number(o.lon, 'f', 5),
+            o.category, o.type, o.foundBy, o.notes }.join(SEP);
+        if (o.mine) f.write("*");                    // '*' = ours to re-announce
+        f.write(line.toUtf8());
+        f.write("\n");
+    }
+    for (auto it = m_objTombs.cbegin(); it != m_objTombs.cend(); ++it)
+        f.write((QString('!') + it.key() + SEP + QString::number(it.value()) + '\n').toUtf8());
+}
+void MeshEngine::emitObjects()
+{
+    QList<SarObj> objs = m_objects.values();
+    std::sort(objs.begin(), objs.end(),
+              [](const SarObj &a, const SarObj &b){ return a.ts < b.ts; });
+    QVariantList l;
+    for (const SarObj &o : objs)
+        l << QVariantMap{ {"id", o.id}, {"category", o.category}, {"type", o.type},
+                          {"lat", o.lat}, {"lon", o.lon}, {"foundBy", o.foundBy},
+                          {"notes", o.notes}, {"ts", o.ts} };
+    emitEvent("objects", {{"list", l}});
+}
+void MeshEngine::txObject(const SarObj &o)
+{
+    const QString pos = QString::number(o.lat, 'f', 5) + ';'
+                      + QString::number(o.lon, 'f', 5);
+    sendPaced(OBJ_ADDR, OBJ_PREFIX + QStringList{ o.id, QString::number(o.ts), pos,
+              o.category, o.type, o.foundBy, o.notes }.join(SEP), false);
+}
+// A station that hears us but not the object's reporter gets the EXACT signed
+// frame passed on once — same stand-down as a room relay: a copy heard while
+// we wait means someone else already did it.
+void MeshEngine::planObjRelay(const QString &key, const QString &fromStr, const QByteArray &info)
+{
+    if (m_objRelay.contains(key) || !needsRoomRelay(fromStr)) return;
+    m_objRelay.insert(key, true);
+    int ranked = 0;
+    const int rank = relayRank(fromStr, &ranked);
+    const int jitter = rank >= 0
+        ? 1500 + rank * 2000 + (int)QRandomGenerator::global()->bounded(600)
+        : 1500 + ranked * 2000 + (int)QRandomGenerator::global()->bounded(3500);
+    QTimer::singleShot(jitter, this, [this, key, info]{
+        const bool standDown = !m_objRelay.value(key, false);
+        m_objRelay.remove(key);
+        if (standDown) return;
+        pacedAttempt(new PacedState{ OBJ_ADDR, QString(), false, now() + MAX_DEFER_MS, info });
+    });
+}
+void MeshEngine::handleObject(const QString &fromStr, const QString &message, const QByteArray &info)
+{
+    if (message.startsWith(OBJD_PREFIX)) {           // a delete: tombstone + relay once
+        const QString id = message.mid(OBJD_PREFIX.size()).section(SEP, 0, 0);
+        if (id.isEmpty()) return;
+        if (m_objTombs.contains(id)) {               // already dead: a relayed copy
+            if (m_objRelay.contains("d:" + id)) m_objRelay["d:" + id] = false;
+            return;
+        }
+        m_objTombs.insert(id, now());
+        const bool had = m_objects.remove(id) > 0;
+        saveObjects();
+        if (had) {
+            emitObjects();
+            emitEvent("object-deleted", {{"id", id}, {"by", fromStr}});
+        }
+        planObjRelay("d:" + id, fromStr, info);
+        return;
+    }
+    if (!message.startsWith(OBJ_PREFIX)) return;
+    const QStringList p = message.mid(OBJ_PREFIX.size()).split(SEP);
+    if (p.size() < 6) return;
+    SarObj o;
+    o.id = p.value(0);
+    o.ts = p.value(1).toLongLong();
+    const QString pos = p.value(2);
+    o.lat = pos.section(';', 0, 0).toDouble();
+    o.lon = pos.section(';', 1, 1).toDouble();
+    o.category = p.value(3);
+    o.type     = p.value(4);
+    o.foundBy  = p.value(5);
+    o.notes    = p.mid(6).join(SEP);
+    if (o.id.isEmpty() || o.type.isEmpty() || (o.lat == 0.0 && o.lon == 0.0)) return;
+    if (m_objTombs.contains(o.id)) {                 // deleted: never comes back
+        if (m_objRelay.contains(o.id)) m_objRelay[o.id] = false;
+        return;
+    }
+    if (m_objects.contains(o.id)) {                  // known: a re-announce or a relay copy
+        if (m_objRelay.contains(o.id)) m_objRelay[o.id] = false;
+        return;
+    }
+    m_objects.insert(o.id, o);
+    saveObjects();
+    emitObjects();
+    emitEvent("object-heard", {{"id", o.id}, {"category", o.category}, {"type", o.type},
+              {"lat", o.lat}, {"lon", o.lon}, {"foundBy", o.foundBy},
+              {"notes", o.notes}, {"ts", o.ts}, {"heardFrom", fromStr}});
+    planObjRelay(o.id, fromStr, info);
+}
+// One of OUR OWN objects re-broadcast per beacon cycle: a station that joined
+// the net after the object was placed still learns it, at beacon pace.
+void MeshEngine::announceOwnObject()
+{
+    QList<SarObj> own;
+    for (const SarObj &o : m_objects)
+        if (o.mine && now() - o.ts > OBJ_FRESH_MS) own << o;
+    if (own.isEmpty()) return;
+    std::sort(own.begin(), own.end(),
+              [](const SarObj &a, const SarObj &b){ return a.id < b.id; });
+    txObject(own.at(m_objAnnCursor++ % own.size()));
 }
 
 // ---- numbered chat, gap recovery, QRT ---------------------------------------
@@ -2917,4 +3173,99 @@ void MeshEngine::pumpOutbox()
     }
     sendChatLines(batch);
     if (m_outbox.isEmpty()) m_outTimer->stop();
+}
+
+// ---------------------------------------------------------------------------
+// APRS interop (PLAN-aprs.md): the HTs on our frequency. Decode is in
+// Aprs.cpp (BlueMap-proven); here is only what to DO with each packet.
+// APRS traffic is unsigned plain text and stays out of every mesh path.
+
+void MeshEngine::handleAprs(const QString &src, const QString &dest,
+                            const QByteArray &info)
+{
+    using namespace mesh25;
+    if (!aprsLooksLike(info)) return;
+    const unsigned char dti = (unsigned char) info.at(0);
+
+    if (dti == ':') {
+        const AprsMsg m = aprsMessage(info);
+        if (!m.ok) return;
+        const bool forUs = m.addressee.compare(myAddr(), Qt::CaseInsensitive) == 0
+                        || m.addressee.compare(m_call, Qt::CaseInsensitive) == 0;
+        if (m.isAck || m.isRej) {
+            if (!forUs) return;
+            for (int i = 0; i < m_aprsOut.size(); ++i)
+                if (m_aprsOut.at(i).id == m.id) {
+                    const AprsOut done = m_aprsOut.takeAt(i);
+                    emitEvent(m.isAck ? "aprs-msg-acked" : "aprs-msg-rejected",
+                              {{"to", done.to}, {"id", done.id}, {"text", done.text}});
+                    if (m_aprsOut.isEmpty() && m_aprsTimer) m_aprsTimer->stop();
+                    return;
+                }
+            // An ack that matches nothing we are waiting for (late, or an id
+            // written in a dialect the match missed) must still be SEEN —
+            // a silently swallowed ack cost a bench afternoon (2026-12-11).
+            emitEvent("aprs-ack-unmatched", {{"from", src}, {"id", m.id},
+                                             {"rej", m.isRej}});
+            return;
+        }
+        emitEvent("aprs-msg", {{"from", src}, {"to", m.addressee},
+                               {"text", m.text}, {"id", m.id},
+                               {"bulletin", m.bulletin}, {"forUs", forUs}});
+        // APRS convention: a directed, numbered message gets an ack — the
+        // HT keeps retrying until it hears one. Bulletins never ack.
+        if (forUs && !m.bulletin && !m.id.isEmpty())
+            aprsRawSend(aprsMakeAck(src, m.id));
+        return;
+    }
+
+    const AprsPos p = aprsPosition(dest, info);
+    if (p.ok) {
+        emitEvent("aprs-pos", {{"call", src}, {"lat", p.lat}, {"lon", p.lon},
+                               {"symbol", QString(p.table) + QString(p.symbol)},
+                               {"comment", p.comment}, {"course", p.course},
+                               {"speed", p.speedKn}, {"mice", p.mice}});
+        return;
+    }
+    if (dti == '>')                                  // status text, shown as-is
+        emitEvent("aprs-raw", {{"call", src},
+                               {"text", QString::fromLatin1(info.mid(1)).trimmed()}});
+}
+
+// One plain AX.25 UI frame, no Mesh25 wrapper, no signature — APRS radios
+// must read it. Tocall APZM25 (APZ = experimental, per the APRS spec).
+// WIDE1-1: BlueMap's Kenwood-proven message frames carry this hop and it is
+// the one remaining byte difference after the C-bit fix (bench 2026-12-11:
+// D75 still refused the pathless frame) — match the proven layout exactly.
+// On simplex the hop changes nothing; near a digi it widens the reach.
+void MeshEngine::aprsRawSend(const QByteArray &info)
+{
+    if (!m_tnc->send(myAddr(), QStringLiteral("APZM25"), info,
+                     { QStringLiteral("WIDE1-1") }))
+        emitEvent("tx-failed", {{"to", "APRS"}, {"why", m_tnc->status()}});
+    noteAir(info.size(), true, false);
+}
+
+// Outgoing APRS messages: the APRS convention is retry-until-ack, a few
+// tries half a minute apart. Progress and the final verdict are events —
+// a message that dies does so LOUDLY in the tab, never silently.
+void MeshEngine::aprsTick()
+{
+    const qint64 n = now();
+    for (int i = m_aprsOut.size() - 1; i >= 0; --i) {
+        AprsOut &o = m_aprsOut[i];
+        if (o.nextMs > n) continue;
+        if (o.tries >= 3) {
+            emitEvent("aprs-msg-failed", {{"to", o.to}, {"id", o.id},
+                      {"text", o.text}, {"why", "no ack after 3 tries"}});
+            m_aprsOut.removeAt(i);
+            continue;
+        }
+        aprsRawSend(mesh25::aprsMakeMessage(o.to, o.text, o.id));
+        ++o.tries;
+        o.nextMs = n + 30000;
+        emitEvent("aprs-msg-sent", {{"to", o.to}, {"id", o.id},
+                  {"text", o.text}, {"try", o.tries}});
+    }
+    if (m_aprsOut.isEmpty() && m_aprsTimer) m_aprsTimer->stop();
 }

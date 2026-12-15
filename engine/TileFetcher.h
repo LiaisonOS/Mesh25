@@ -42,6 +42,10 @@ public:
     // ~/.local/share/liaisonos/mesh25/tilefetch.log
     static void log(const QString &line);
 
+    // After MapTiles::recreateCache(): drop the dead write connection and
+    // re-arm the fetcher so the fresh db is created on the next store.
+    void reopenStore();
+
 signals:
     void tileStored(int z, int x, int y);   // now in the cache db — redraw it
     // User-facing state for the map's status strip: problems are loud and
@@ -54,6 +58,11 @@ signals:
     // The offline back-off ended: the viewport should re-request what is
     // still missing (the queue was dropped when we went quiet).
     void resumed();
+    // The cache db cannot be written (disk full, permissions, corruption).
+    // Emitted ONCE per source with a diagnosed, human reason — the map window
+    // shows it and offers to recreate the cache. Never silent: an unwritable
+    // cache looked exactly like "0% and no message" for a whole afternoon.
+    void cacheTrouble(const QString &file, const QString &reason);
 
 private slots:
     void onFinished(QNetworkReply *reply);
@@ -61,8 +70,9 @@ private slots:
 private:
     static QString keyOf(int z, int x, int y);
     void pump();                            // keep up to kParallel requests out
-    bool openStore();                       // RW connection, creates the db/table
-    bool store(int z, int x, int y, const QByteArray &data);
+    bool openStore(QString *err = nullptr); // RW connection, creates the db/table
+    bool store(int z, int x, int y, const QByteArray &data, QString *err = nullptr);
+    QString diagnoseStore(const QString &sqlErr) const;  // disk full? perms? corrupt?
     QString urlFor(int z, int x, int y) const;
 
     QNetworkAccessManager  m_nam;
@@ -72,9 +82,12 @@ private:
     QList<QVector<int>>    m_queue;         // {z,x,y} waiting
     QSet<QString>          m_queued;        // mirror of m_queue for dedup
     QSet<QString>          m_inflight;      // on the wire
-    QSet<QString>          m_failed;        // server said no: not re-asked this session
+    QSet<QString>          m_failed;        // server said NO (401/403/404): not re-asked this session
+    QSet<QString>          m_parked;        // transient 3-strikes: re-allowed at every resume
     QHash<QString, int>    m_attempts;      // transient failures per tile (3 strikes)
     int                    m_errors = 0;    // consecutive network failures
+    int                    m_throttleStreak = 0; // consecutive 429 pauses (backoff doubles)
+    int                    m_storeFails = 0;     // consecutive cache-write failures
     qint64                 m_quietUntil = 0; // offline backoff deadline (ms epoch)
     bool                   m_saidNotOk = false, m_saidZoom = false;  // log once
     int                    m_batchTotal = 0, m_batchDone = 0;  // progress batch

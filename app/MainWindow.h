@@ -34,6 +34,7 @@ class QLabel;
 class ScenarioRunner;
 #endif
 class QActionGroup;
+class WxService;
 class QListWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -44,6 +45,7 @@ class QTcpSocket;
 class MailWindow;
 class NetMapWindow;
 class RemoteHead;
+class CotBridge;
 
 class MainWindow : public QMainWindow
 {
@@ -102,10 +104,9 @@ private slots:
     void clearCurrentRoom();   // wipe the visible messages in the active room
     // Beacons
     void toggleBeacon(bool on);
-    void setBeaconInterval();
-    void setBeaconText();
+    void openBeaconDialog();          // ONE dialog: text, intervals, startup, smart move
     void beaconNow();                 // send a single beacon right now
-    void toggleBeaconAtStart(bool on);// beacon once automatically on startup
+    void smartBeaconTick();           // move/park check (smart beaconing)
     void onRosterActivated();
     void ageRoster();
     void openMailbox();
@@ -116,10 +117,13 @@ private slots:
     void openKeys();                  // key management: identity + known station keys
     void openPathfinder();
     void openTrace(const QString &target = QString());   // Network ▸ Traceroute…
-    void openNetworkMap();
+    void openNetworkMap();                  // graph-only window (Network menu)
+    void openMapView();                     // map-only window (main-view button)
+    class NetMapWindow *createNetWindow(const QString &memKey);  // shared wiring
     void openRoutes();                // learned links + routes (route learning, step 1)
     void openRemoteAccess();          // Station ▸ Remote access… (phone head server)
     void openCluster();               // Station ▸ Cluster… (two rigs = one station)
+    void openAtakDialog();            // Station ▸ ATAK / TAK devices… (local TAK server)
     void openHelp();                  // bilingual usage guide
     void openAbout();                 // bilingual about + ChatterVox credit
     void sendMesh(bool urgent = false);
@@ -277,7 +281,13 @@ private:
     // Grids learned through the net (engine "grid" events: a neighbour's
     // beacon report or gossip) for stations whose own beacon we never hear.
     QHash<QString, QString> m_reportedGrid;        // base call (upper) -> grid
+    QVariantList m_mapObjects;                     // SAR objects from the engine (map + ATAK)
     QString knownGrid(const QString &call) const;  // own beacon grid, else reported
+    // APRS interop (PLAN-aprs.md): guests heard on our frequency. The switch
+    // persists; the APRS tab appears on the first packet heard; the stations
+    // feed the map windows as guests (yellow diamonds), never the mesh.
+    bool m_aprsOn = false;
+    QHash<QString, QVariantMap> m_aprsStations;    // call -> lat/lon/comment/ms
     QTreeWidget *m_roster = nullptr;
     // DM tabs reached through a relay (Pathfinder / relayed message): replies
     // typed there go through that same relay, until the station is heard
@@ -320,7 +330,18 @@ private:
     QString  m_beaconText = "QRV";
     bool     m_beaconAtStart = false;    // fire one beacon when the mode comes up
     QAction *m_beaconToggleAction = nullptr;
-    QAction *m_beaconAtStartAction = nullptr;
+    // Smart move beaconing (persisted): a beacon when the station has MOVED
+    // m_beaconMoveM metres — but never more often than m_beaconMinS seconds
+    // (at 100 km/h a 100 m rule alone would beacon every 3.6 s). Parked, the
+    // classic interval still applies. In smart mode the GUI owns the schedule
+    // (the GPS lives here); the engine's own beacon timer is kept OFF.
+    bool     m_beaconSmart  = false;
+    int      m_beaconMoveM  = 100;       // metres moved → beacon due
+    int      m_beaconMinS   = 30;        // floor between move-beacons (seconds)
+    QTimer  *m_smartBeacon  = nullptr;   // 5 s checker while smart mode is on
+    qint64   m_lastBeaconMs = 0;         // when OUR last beacon went out
+    double   m_lastBeaconLat = 0, m_lastBeaconLon = 0;
+    bool     m_lastBeaconPosOk = false;  // last beacon carried a GPS position
     bool     m_ready = false;
     bool     m_signedOff = false;        // QRT went out: the next close is final
     int      m_flushTries = 0;
@@ -355,6 +376,9 @@ private:
     // Remote head server (PLAN-socket-protocol.md phase 1): the Android app /
     // a bench websocat watches this station over LAN or WAN. Watch-only.
     RemoteHead  *m_remote = nullptr;
+    // WX room service (PLAN-wx.md): EC/NOAA alerts posted into room WX
+    // through the SAME path as the Send button — outbox, pacing, numbering.
+    WxService   *m_wx = nullptr;
     QTimer      *m_remoteRoster = nullptr;      // debounce full-roster pushes
     QTimer      *m_remoteMail = nullptr;        // debounce mailbox pushes to heads
     void         remoteMailSyncSoon();          // the mailbox changed → push it (debounced)
@@ -366,7 +390,14 @@ private:
     QJsonArray   remoteStationsJson() const;    // roster + gossip-only stations
     void         remoteRosterSoon();            // roster changed → push it (debounced)
 
-    NetMapWindow *m_netmap = nullptr;
+    // ATAK/TAK bridge: this station hosts a local TAK server (TLS); ATAK and
+    // WinTAK devices on the LAN connect to it. Station ▸ ATAK / TAK devices…
+    CotBridge   *m_cot = nullptr;
+    void         feedCot();                     // push roster + own position to the bridge
+    QString      atakInstructionsHtml() const;  // the per-device setup steps, with our LAN IP
+
+    NetMapWindow *m_netmap = nullptr;   // graph-only window
+    NetMapWindow *m_mapWin = nullptr;   // map-only window (SAR view)
     class RangeTestWindow *m_range = nullptr;   // Network ▸ Range test…
     class RawViewWindow *m_rawView = nullptr;   // Network ▸ Raw packets…
     // How loud each station arrives here (Direwolf modes): Network ▸ Audio levels…

@@ -6,8 +6,12 @@
 
 namespace mesh25 {
 
-// Encode one 7-byte address block. ssidBase: 0xE0 for dest/src (C-bit set),
-// 0x60 for a not-yet-repeated digi. lastAddr sets the address-extension bit.
+// Encode one 7-byte address block. ssidBase: 0xE0 for the dest (C-bit set),
+// 0x60 for the source (C-bit clear — the AX.25 v2 command frame; both bits
+// set is a combination no standard gear sends, and the Kenwood APRS stack
+// REFUSED such frames on the bench 2026-12-11; BlueMap's proven frames and
+// the HTs' own use one-set/one-clear). Digis: 0x60 not yet repeated, 0xE0
+// (H-bit) once used. lastAddr sets the address-extension bit.
 static void encodeCall(std::vector<uint8_t> &out, const std::string &callSsid,
                        bool lastAddr, uint8_t ssidBase)
 {
@@ -54,7 +58,7 @@ std::vector<uint8_t> ax25EncodeUi(const std::string &source, const std::string &
     std::vector<uint8_t> f;
     const bool noDigis = path.empty();
     encodeCall(f, dest,   false,   0xE0);
-    encodeCall(f, source, noDigis, 0xE0);
+    encodeCall(f, source, noDigis, 0x60);
     for (size_t i = 0; i < path.size() && i < 8; ++i) {
         std::string hop = path[i];
         bool used = false;

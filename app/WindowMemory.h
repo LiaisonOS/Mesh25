@@ -14,6 +14,7 @@
 #include <QObject>
 #include <QWidget>
 #include <QEvent>
+#include <QRect>
 #include <QSettings>
 #include <QString>
 
@@ -35,15 +36,32 @@ protected:
         case QEvent::Show:
             if (!m_restored) {
                 m_restored = true;
-                const QByteArray g = QSettings().value(settingsKey()).toByteArray();
-                if (!g.isEmpty()) w->restoreGeometry(g);
+                // A plain rect + a maximized flag, applied explicitly. The
+                // Qt saveGeometry()/restoreGeometry() blob used before left
+                // the WINDOW MANAGER believing a once-maximized window was
+                // still maximized while it sat at normal size — from then on
+                // the titlebar maximize button did nothing, forever (field
+                // report 2026-12-10, the network map).
+                const QSettings s;
+                const QRect r = s.value(rectKey()).toRect();
+                if (r.isValid()) w->setGeometry(r);
+                if (s.value(maxKey(), false).toBool())
+                    w->setWindowState(w->windowState() | Qt::WindowMaximized);
             }
             break;
         case QEvent::Hide:
         case QEvent::Close:
             // Only once the saved state has been applied: a window hidden
             // before its first show must not overwrite the stored geometry.
-            if (m_restored) QSettings().setValue(settingsKey(), w->saveGeometry());
+            if (m_restored) {
+                QSettings s;
+                const bool max = w->isMaximized() || w->isFullScreen();
+                s.setValue(maxKey(), max);
+                // Never store the maximized rect as the normal one: keep the
+                // size the window returns to when un-maximized.
+                const QRect r = max ? w->normalGeometry() : w->geometry();
+                if (r.isValid()) s.setValue(rectKey(), r);
+            }
             break;
         default:
             break;
@@ -53,7 +71,10 @@ protected:
 
 private:
     WindowMemory(QWidget *parent, const QString &key) : QObject(parent), m_key(key) {}
-    QString settingsKey() const { return "window/" + m_key + "/geometry"; }
+    // New keys on purpose: the old "/geometry" blobs may carry the poisoned
+    // maximized state, so they are abandoned, not migrated.
+    QString rectKey() const { return "window/" + m_key + "/rect"; }
+    QString maxKey()  const { return "window/" + m_key + "/max"; }
 
     QString m_key;
     bool    m_restored = false;

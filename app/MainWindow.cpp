@@ -13,6 +13,7 @@
 #include "NetMapWindow.h"
 #include "RangeTestWindow.h"
 #include "RawViewWindow.h"
+#include "WxService.h"
 #include "AudioLevels.h"
 #include "Geo.h"
 #include "MeshEngine.h"
@@ -23,8 +24,14 @@
 #include "Keystore.h"
 #include "Crypto.h"
 #include "RemoteHead.h"
+#include "CotBridge.h"
+#include "ObjectManagerDialog.h"
+#include "TakIdentity.h"
+#include <QNetworkInterface>
+#include <QHostAddress>
 #include <QSpinBox>
 #include <QCheckBox>
+#include <QScrollArea>
 
 #include <QCoreApplication>
 #include <QBrush>
@@ -125,6 +132,9 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     m_gpsLabel->setToolTip("Position used for your beacon. GPS live = from gpsd; "
                            "manual = the grid in your operator profile.");
     root->addWidget(m_gpsLabel);
+    // The quick-action buttons that used to sit on this row and on the tab
+    // bar corner now live in ONE row at the right end of the menu bar — see
+    // setupMenu() (operator request 2026-12-11).
 
     m_kissBar = new QFrame(central);
     m_kissBar->setStyleSheet("QFrame { background:#5c1a1a; border:1px solid #cc4444; border-radius:4px; }"
@@ -163,24 +173,6 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     m_tabs->setMovable(true);
     connect(m_tabs, &QTabWidget::currentChanged,    this, &MainWindow::onTabChanged);
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::onTabCloseRequested);
-
-    QWidget *corner = new QWidget(m_tabs);
-    QHBoxLayout *cornerLay = new QHBoxLayout(corner);
-    cornerLay->setContentsMargins(0, 0, 0, 0);
-    cornerLay->setSpacing(4);
-    QPushButton *joinBtn = new QPushButton("＋ Room", corner);
-    joinBtn->setToolTip("Join a chat room (1-6 letters/digits, e.g. NET1)");
-    QPushButton *dmBtn = new QPushButton("✉ DM", corner);
-    dmBtn->setToolTip("Private message to one station (callsign, e.g. VA2GWM or VA2GWM-7)");
-    QPushButton *clearBtn = new QPushButton("🗑 Clear", corner);
-    clearBtn->setToolTip("Clear the messages shown in the current room (Ctrl+L)");
-    cornerLay->addWidget(joinBtn);
-    cornerLay->addWidget(dmBtn);
-    cornerLay->addWidget(clearBtn);
-    connect(joinBtn, &QPushButton::clicked, this, &MainWindow::promptJoinRoom);
-    connect(dmBtn,   &QPushButton::clicked, this, &MainWindow::promptNewDm);
-    connect(clearBtn, &QPushButton::clicked, this, &MainWindow::clearCurrentRoom);
-    m_tabs->setCornerWidget(corner, Qt::TopRightCorner);
 
     // Left: Stations-on-Air roster (beacon-driven). Right: chat tabs.
     QWidget *rosterPanel = new QWidget(central);
@@ -245,6 +237,30 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     row->addWidget(m_input, 1);
     row->addWidget(m_send);
     root->addLayout(row);
+
+    m_wx = new WxService(this);
+    m_wx->setSender([this](const QString &line) -> bool {
+        if (!m_engine || !m_tnc || !m_tnc->isConnected())
+            return false;                 // held in the service, offered again
+        if (!m_joinedRooms.contains(QStringLiteral("WX")))
+            joinRoom(QStringLiteral("WX"));
+        engineCommand(QJsonObject{ {"type", "tx"}, {"to", "WX"}, {"text", line} });
+        return true;
+    });
+    connect(m_wx, &WxService::enabledChanged, this, [this](bool on) {
+        if (on && m_ready) { m_wx->setJitterSeed(m_me); joinRoom(QStringLiteral("WX")); }
+    });
+    connect(m_wx, &WxService::trouble, this, [this](const QString &msg) {
+        appendSystem(m_logs.contains(QStringLiteral("WX"))
+                         ? QStringLiteral("WX") : activeChannelKey(), msg);
+    });
+
+    // The geographic map exists from startup, HIDDEN: trail recording lives in
+    // the map window, and recording must not depend on the operator keeping a
+    // window open. Walk 2026-12-13: 58 beacons received while the map was
+    // closed left ONE trail point — the whole track existed only on the air.
+    m_mapWin = createNetWindow("mapview");
+    m_mapWin->setFixedMode(true);
 
     setCentralWidget(central);
     setupMenu();
@@ -322,11 +338,27 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     m_remoteRoster->setInterval(400);     // beacons arrive in bursts: one push
     connect(m_remoteRoster, &QTimer::timeout, this, [this]() {
         m_remote->broadcast("roster", QJsonObject{ { "stations", remoteStationsJson() } });
+        feedCot();          // the ATAK bridge gets the same debounced picture
     });
     {
         QSettings s;
         if (s.value("remote/enabled", false).toBool())
             m_remote->start(quint16(s.value("remote/port", RemoteHead::kDefaultPort).toUInt()));
+    }
+
+    // ATAK/TAK bridge: this station hosts a local TAK server; ATAK/WinTAK
+    // devices on the LAN connect to it (Station ▸ ATAK / TAK devices…).
+    m_cot = new CotBridge(this);
+    connect(m_cot, &CotBridge::inboundNote, this,
+            [this](const QString &s) { appendSystem("CQ", "🗺 " + s); });
+    connect(m_cot, &CotBridge::statusChanged, this,
+            [this](const QString &s) { appendSystem("CQ", "🗺 " + s); });
+    {
+        QSettings s;
+        TakIdentity::setExportDir(s.value("atak/dir").toString());
+        m_cot->setPort(s.value("atak/port", CotBridge::kDefaultPort).toInt());
+        if (s.value("atak/enabled", false).toBool())
+            m_cot->setEnabled(true);
     }
     // Cluster (PLAN-cluster.md): the engine bridges only while a peer link is
     // up, on either side — the accepting side needs no configuration at all.
@@ -368,6 +400,12 @@ void MainWindow::setupMenu()
             this, &MainWindow::setStationSsid);
     connect(station->addAction("📱 Remote access (phone / head)…"), &QAction::triggered,
             this, &MainWindow::openRemoteAccess);
+    connect(station->addAction("🗺 ATAK / TAK devices…"), &QAction::triggered,
+            this, &MainWindow::openAtakDialog);
+    connect(station->addAction("⌖ SAR object library…"), &QAction::triggered, this, [this]{
+        ObjectManagerDialog d(this);
+        d.exec();
+    });
     connect(station->addAction("📡 Cluster (two rigs, one station)…"), &QAction::triggered,
             this, &MainWindow::openCluster);
 
@@ -418,13 +456,8 @@ void MainWindow::setupMenu()
     m_beaconToggleAction->setCheckable(true);
     m_beaconToggleAction->setChecked(m_beaconEnabled);
     connect(m_beaconToggleAction, &QAction::toggled, this, &MainWindow::toggleBeacon);
-    connect(beacon->addAction("Interval…"),    &QAction::triggered, this, &MainWindow::setBeaconInterval);
-    connect(beacon->addAction("Beacon text…"), &QAction::triggered, this, &MainWindow::setBeaconText);
-    beacon->addSeparator();
-    m_beaconAtStartAction = beacon->addAction("Beacon on startup");
-    m_beaconAtStartAction->setCheckable(true);
-    m_beaconAtStartAction->setChecked(m_beaconAtStart);
-    connect(m_beaconAtStartAction, &QAction::toggled, this, &MainWindow::toggleBeaconAtStart);
+    connect(beacon->addAction("Beacon settings…"), &QAction::triggered,
+            this, &MainWindow::openBeaconDialog);
 
     QMenu *mail = menuBar()->addMenu("&Mail");
     QAction *openBox = mail->addAction("Open mailbox");
@@ -454,6 +487,8 @@ void MainWindow::setupMenu()
     connect(tr, &QAction::triggered, this, [this]() { openTrace(); });
     connect(net->addAction("Audio levels… (how loud stations arrive)"), &QAction::triggered,
             this, &MainWindow::openAudioLevels);
+    connect(net->addAction("WX alerts… (weather into the WX room)"), &QAction::triggered,
+            this, [this]() { if (m_wx) m_wx->openDialog(this); });
     connect(net->addAction("Range test…"), &QAction::triggered, this, [this]() {
         RangeTestWindow *w = rangeWindow();
         w->show(); w->raise(); w->activateWindow();
@@ -469,6 +504,22 @@ void MainWindow::setupMenu()
     connect(mesh, &QAction::triggered, this, [this]() { sendMesh(false); });
     connect(net->addAction("Send URGENT via mesh… (Emergency)"), &QAction::triggered,
             this, [this]() { sendMesh(true); });
+    net->addSeparator();
+    // APRS interop (PLAN-aprs.md): hear the APRS HTs on our frequency — their
+    // positions on the map (yellow diamonds), their messages in an APRS tab.
+    QAction *aprsAct = net->addAction("📻 APRS interop (hear APRS HTs)");
+    aprsAct->setCheckable(true);
+    m_aprsOn = QSettings().value("aprs/on", false).toBool();
+    aprsAct->setChecked(m_aprsOn);
+    connect(aprsAct, &QAction::toggled, this, [this](bool on) {
+        m_aprsOn = on;
+        QSettings().setValue("aprs/on", on);
+        engineCommand(QJsonObject{ {"type", "aprs"}, {"on", on} });
+        appendSystem(activeChannelKey(), on
+            ? "APRS interop ON — APRS stations heard on this frequency will "
+              "appear on the map and open an APRS tab."
+            : "APRS interop OFF.");
+    });
     net->addSeparator();
     connect(net->addAction("🔌 Reconnect KISS TNC"), &QAction::triggered, this, [this]() {
         if (!m_tnc) return;
@@ -501,6 +552,43 @@ void MainWindow::setupMenu()
     connect(doc, &QAction::triggered, this, &MainWindow::openHelp);
     help->addSeparator();
     connect(help->addAction("ℹ About Mesh25…"), &QAction::triggered, this, &MainWindow::openAbout);
+
+    // The five quick-action buttons in ONE row after the Help menu (operator
+    // request 2026-12-11): the GPS row and the tab bar stay clean.
+    QWidget *quick = new QWidget(menuBar());
+    QHBoxLayout *ql = new QHBoxLayout(quick);
+    ql->setContentsMargins(4, 2, 6, 2);
+    ql->setSpacing(4);
+    // Compact padding only — colour and font still come from the window
+    // theme, so the buttons stay green. The theme's wide padding here would
+    // push the menu bar's minimum width past a 7" screen (xfwm4 then
+    // silently refuses to maximize).
+    quick->setStyleSheet("QPushButton { padding: 2px 8px; }");
+    QPushButton *beaconBtn = new QPushButton("📡 Beacon now", quick);
+    beaconBtn->setToolTip("Send one beacon immediately (Ctrl+B): your grid, "
+                          "your text and the stations you hear.");
+    connect(beaconBtn, &QPushButton::clicked, this, &MainWindow::beaconNow);
+    // The geographic SAR map lives here now; Network ▸ Network map is the
+    // who-hears-whom graph only (field 2026-12-10).
+    QPushButton *mapBtn = new QPushButton("🗺 Map", quick);
+    mapBtn->setToolTip("Open the map: stations at their true positions, trails, "
+                       "SAR objects, grid and scales.");
+    connect(mapBtn, &QPushButton::clicked, this, &MainWindow::openMapView);
+    QPushButton *joinBtn = new QPushButton("＋ Room", quick);
+    joinBtn->setToolTip("Join a chat room (1-6 letters/digits, e.g. NET1)");
+    connect(joinBtn, &QPushButton::clicked, this, &MainWindow::promptJoinRoom);
+    QPushButton *dmBtn = new QPushButton("✉ DM", quick);
+    dmBtn->setToolTip("Private message to one station (callsign, e.g. VA2GWM or VA2GWM-7)");
+    connect(dmBtn, &QPushButton::clicked, this, &MainWindow::promptNewDm);
+    QPushButton *clearBtn = new QPushButton("🗑 Clear", quick);
+    clearBtn->setToolTip("Clear the messages shown in the current room (Ctrl+L)");
+    connect(clearBtn, &QPushButton::clicked, this, &MainWindow::clearCurrentRoom);
+    ql->addWidget(beaconBtn);
+    ql->addWidget(mapBtn);
+    ql->addWidget(joinBtn);
+    ql->addWidget(dmBtn);
+    ql->addWidget(clearBtn);
+    menuBar()->setCornerWidget(quick, Qt::TopRightCorner);
 }
 
 void MainWindow::sendMesh(bool urgent)
@@ -677,34 +765,69 @@ bool MainWindow::myLatLon(double &lat, double &lon) const
     return Geo::gridToLatLon(myGrid(), lat, lon);
 }
 
+NetMapWindow *MainWindow::createNetWindow(const QString &memKey)
+{
+    // No parent → the WM treats it as a fully independent window (not
+    // "transient for" the main window), so it won't stay pinned on top and
+    // can be moved/sent behind — important on a small tablet.
+    NetMapWindow *w = new NetMapWindow(nullptr);
+    WindowMemory::attach(w, memKey);
+    w->setAttribute(Qt::WA_QuitOnClose, false);   // closing it won't quit the app
+    connect(w, &NetMapWindow::refreshRequested, this, &MainWindow::pushNetMap);
+    connect(w, &NetMapWindow::stationActivated, this, [this](const QString &c) {
+        if (!c.isEmpty() && c != m_me) openDmTo(c);   // don't DM yourself
+    });
+    connect(w, &NetMapWindow::mailRequested, this, [this](const QString &c) {
+        if (c.isEmpty()) return;
+        MailWindow *m = mailbox();
+        m->show(); m->raise(); m->activateWindow();
+        m->openCompose(c);                            // compose addressed to this station
+    });
+    // SAR objects: the map places/deletes, the ENGINE owns the store,
+    // the broadcast, and the net-wide tombstone.
+    connect(w, &NetMapWindow::objectAdded, this,
+            [this](const QString &cat, const QString &typ,
+                   double lat, double lon, const QString &notes) {
+        // "objtype", not "type" — "type" is the command selector itself.
+        sendCmd(QJsonObject{ {"type", "object-add"}, {"category", cat},
+                             {"objtype", typ}, {"lat", lat}, {"lon", lon},
+                             {"notes", notes} });
+    });
+    connect(w, &NetMapWindow::objectDeleted, this, [this](const QString &id) {
+        sendCmd(QJsonObject{ {"type", "object-del"}, {"id", id} });
+    });
+    w->setObjects(m_mapObjects);                      // whatever arrived before it opened
+    return w;
+}
+
+// Network ▸ Network map: the who-hears-whom GRAPH, nothing else — the
+// geographic map has its own window on the main-view Map button.
 void MainWindow::openNetworkMap()
 {
     if (!m_netmap) {
-        // No parent → the WM treats it as a fully independent window (not
-        // "transient for" the main window), so it won't stay pinned on top and
-        // can be moved/sent behind — important on a small tablet.
-        m_netmap = new NetMapWindow(nullptr);
-        WindowMemory::attach(m_netmap, "netmap");
-        m_netmap->setAttribute(Qt::WA_QuitOnClose, false);   // closing it won't quit the app
-        connect(m_netmap, &NetMapWindow::refreshRequested, this, &MainWindow::pushNetMap);
-        connect(m_netmap, &NetMapWindow::stationActivated, this, [this](const QString &c) {
-            if (!c.isEmpty() && c != m_me) openDmTo(c);   // don't DM yourself
-        });
-        connect(m_netmap, &NetMapWindow::mailRequested, this, [this](const QString &c) {
-            if (c.isEmpty()) return;
-            MailWindow *m = mailbox();
-            m->show(); m->raise(); m->activateWindow();
-            m->openCompose(c);                            // compose addressed to this station
-        });
+        m_netmap = createNetWindow("netmap");
+        m_netmap->setFixedMode(false);
     }
     applyThemeToCompanions();   // match the current Dark/Light theme
     m_netmap->show(); m_netmap->raise(); m_netmap->activateWindow();
     pushNetMap();
 }
 
+// Main-view Map button: the geographic SAR map (tiles, trails, objects, grid).
+void MainWindow::openMapView()
+{
+    if (!m_mapWin) {
+        m_mapWin = createNetWindow("mapview");
+        m_mapWin->setFixedMode(true);
+    }
+    applyThemeToCompanions();   // match the current Dark/Light theme
+    m_mapWin->show(); m_mapWin->raise(); m_mapWin->activateWindow();
+    pushNetMap();
+}
+
 void MainWindow::pushNetMap()
 {
-    if (!m_netmap) return;
+    if (!m_netmap && !m_mapWin) return;   // feeds BOTH the graph and map windows
     QVector<NetMapWindow::Node> nodes;
 
     // Self node (from our own grid).
@@ -767,7 +890,23 @@ void MainWindow::pushNetMap()
         n.hasPos = true; n.lat = la; n.lon = lo;
         nodes.append(n);
     }
-    m_netmap->setData(nodes);
+    // APRS guests ride along separately (PLAN-aprs.md): the map draws them
+    // as yellow diamonds, the graph never sees them at all.
+    QVector<NetMapWindow::Node> guests;
+    for (auto it = m_aprsStations.constBegin(); it != m_aprsStations.constEnd(); ++it) {
+        if (m_stations.contains(it.key())) continue;   // a mesh member outranks its echo
+        NetMapWindow::Node g;
+        g.call = it.key();
+        g.aprs = true;
+        g.hasPos = true;
+        g.lat = it.value().value("lat").toDouble();
+        g.lon = it.value().value("lon").toDouble();
+        g.lastHeard = it.value().value("ms").toLongLong();
+        g.note = it.value().value("comment").toString();
+        guests.append(g);
+    }
+    if (m_netmap) { m_netmap->setAprsStations(guests); m_netmap->setData(nodes); }
+    if (m_mapWin) { m_mapWin->setAprsStations(guests); m_mapWin->setData(nodes); }
 }
 
 // ---- Remote head (PLAN-socket-protocol.md phase 1, watch-only) -------------
@@ -957,6 +1096,184 @@ void MainWindow::openRemoteAccess()
         tok->setText(m_remote->regenerateToken());
     });
     connect(m_remote, &RemoteHead::clientsChanged, &dlg, refresh);
+
+    refresh();
+    dlg.exec();
+}
+
+// Give the ATAK bridge the same picture the remote heads get: every heard
+// station with its position, plus this station.
+void MainWindow::feedCot()
+{
+    if (!m_cot) return;
+    m_cot->setStations(remoteStationsJson().toVariantList());
+    QVariantMap me;
+    if (!m_me.isEmpty() && !m_me.startsWith("N0CALL")) {
+        double la = 0, lo = 0;
+        me.insert("call", m_me);
+        if (myLatLon(la, lo)) { me.insert("lat", la); me.insert("lon", lo); }
+        me.insert("grid", myGrid());
+        me.insert("hasFix", gpsFixFresh());
+    }
+    m_cot->setLocal(me);
+}
+
+// The per-device setup, spelled out with this station's real addresses so the
+// operator can read it straight into the tablet.
+QString MainWindow::atakInstructionsHtml() const
+{
+    QStringList ips;
+    const auto addrs = QNetworkInterface::allAddresses();
+    for (const QHostAddress &a : addrs)
+        if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback())
+            ips << a.toString();
+    const int port = QSettings().value("atak/port", CotBridge::kDefaultPort).toInt();
+    return QString(
+        "1. Copy <b>mesh25-truststore.p12</b> and <b>mesh25-client.p12</b> from the "
+        "folder above onto the device.<br>"
+        "2. In ATAK: Settings ▸ Network Connections ▸ add a server — address "
+        "<b>%1</b>, port <b>%2</b>, protocol <b>SSL</b>.<br>"
+        "3. In the server's <i>Advanced Options</i>, uncheck <i>Use default SSL/TLS "
+        "certificates</i>, then import the truststore and the client certificate "
+        "from step 1 (password <b>atakatak</b>).<br>"
+        "4. Leave <i>Use Authentication</i> and <i>Enroll for Client Certificate</i> "
+        "unchecked. If a credentials dialog pops up anyway, press <b>Cancel</b> — "
+        "the connection goes green without it.")
+        .arg(ips.isEmpty() ? QStringLiteral("this station's LAN IP") : ips.join("</b> or <b>"),
+             QString::number(port));
+}
+
+// Station ▸ ATAK / TAK devices…: Mesh25 as a local TAK server. Turning it on
+// walks the operator through the one-time certificate export: pick a folder,
+// the two p12 files land there, and the steps for each device are on screen.
+void MainWindow::openAtakDialog()
+{
+    QSettings s;
+    QDialog dlg(this);
+    dlg.setWindowTitle("Mesh25 — ATAK / TAK devices");
+    dlg.setStyleSheet(companionStyle());
+    // The content (intro + form + the numbered ATAK steps) is taller than a 7"
+    // field screen: everything but the Close button lives in a scroll area.
+    QVBoxLayout *outer = new QVBoxLayout(&dlg);
+    QScrollArea *scroll = new QScrollArea(&dlg);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    QWidget *body = new QWidget(scroll);
+    QVBoxLayout *lay = new QVBoxLayout(body);
+    QLabel *info = new QLabel(
+        "Mesh25 hosts a local <b>TAK server</b>: ATAK/WinTAK devices on the LAN "
+        "connect to this station and see every Mesh25 station on their map, with "
+        "the room chat as GeoChat. What their operator types in <i>All Chat Rooms</i> "
+        "goes on the air as this station's own signed messages.", &dlg);
+    info->setWordWrap(true);
+    lay->addWidget(info);
+
+    QCheckBox *on = new QCheckBox("Host a TAK server (listen on the network)", &dlg);
+    on->setChecked(m_cot->enabled());
+    lay->addWidget(on);
+
+    QFormLayout *form = new QFormLayout();
+    QSpinBox *port = new QSpinBox(&dlg);
+    port->setRange(1024, 65535);
+    port->setValue(int(s.value("atak/port", CotBridge::kDefaultPort).toUInt()));
+    form->addRow("Port:", port);
+    QLineEdit *dir = new QLineEdit(s.value("atak/dir").toString(), &dlg);
+    dir->setReadOnly(true);
+    dir->setPlaceholderText("where the two certificate files are written");
+    QPushButton *browse = new QPushButton("Browse…", &dlg);
+    QHBoxLayout *dirRow = new QHBoxLayout();
+    dirRow->addWidget(dir, 1);
+    dirRow->addWidget(browse);
+    form->addRow("Certificates folder:", dirRow);
+    lay->addLayout(form);
+
+    QPushButton *exp = new QPushButton("Export the two certificate files now", &dlg);
+    lay->addWidget(exp);
+
+    QLabel *expStatus = new QLabel(&dlg);
+    expStatus->setWordWrap(true);
+    lay->addWidget(expStatus);
+
+    QLabel *listenLbl = new QLabel(&dlg);
+    listenLbl->setWordWrap(true);
+    lay->addWidget(listenLbl);
+
+    lay->addWidget(new QLabel("<b>On each ATAK device (once):</b>", &dlg));
+    QLabel *setup = new QLabel(atakInstructionsHtml(), &dlg);
+    setup->setWordWrap(true);
+    setup->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    lay->addWidget(setup);
+
+    lay->addStretch(1);
+    scroll->setWidget(body);
+    outer->addWidget(scroll, 1);
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    outer->addWidget(bb);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::close);
+    // Fit the 7" field screens (1280x800 minus panel): never taller than what
+    // the screen offers; the scroll area absorbs the rest.
+    const QRect avail = QGuiApplication::primaryScreen()
+                            ? QGuiApplication::primaryScreen()->availableGeometry()
+                            : QRect(0, 0, 1280, 800);
+    dlg.resize(640, qMin(760, avail.height() - 60));
+
+    auto pickDir = [this, dir]() -> bool {
+        const QString d = QFileDialog::getExistingDirectory(this,
+            "Folder for the ATAK certificate files",
+            dir->text().isEmpty() ? QDir::homePath() : dir->text());
+        if (d.isEmpty()) return false;
+        dir->setText(d);
+        QSettings().setValue("atak/dir", d);
+        TakIdentity::setExportDir(d);
+        return true;
+    };
+    auto doExport = [dir, expStatus, pickDir]() -> bool {
+        if (dir->text().isEmpty() && !pickDir()) {
+            expStatus->setText("<span style='color:#cc4444'>Pick a folder first — the "
+                               "devices need these two files.</span>");
+            return false;
+        }
+        QString e1, e2;
+        const QString t = TakIdentity::exportTruststore(&e1);
+        const QString c = t.isEmpty() ? QString() : TakIdentity::exportClientCert(&e2);
+        if (t.isEmpty() || c.isEmpty()) {
+            expStatus->setText("<span style='color:#cc4444'>Export failed: "
+                               + (t.isEmpty() ? e1 : e2).toHtmlEscaped() + "</span>");
+            return false;
+        }
+        expStatus->setText("<span style='color:#4ade80'>Exported:</span><br>"
+                           + t.toHtmlEscaped() + "<br>" + c.toHtmlEscaped());
+        return true;
+    };
+    auto refresh = [this, listenLbl, port, setup]() {
+        const int n = m_cot->clientCount();
+        if (m_cot->isListening())
+            listenLbl->setText(QString("<span style='color:#4ade80'>TAK server listening on "
+                                       "port %1 — %2 device%3 connected</span>")
+                                   .arg(m_cot->port()).arg(n).arg(n == 1 ? "" : "s"));
+        else
+            listenLbl->setText("<span style='color:#cc4444'>The TAK server is off</span>");
+        QSettings st;
+        st.setValue("atak/port", port->value());    // keep the steps' text honest
+        setup->setText(atakInstructionsHtml());
+    };
+    auto apply = [this, on, port, doExport, refresh]() {
+        QSettings st;
+        st.setValue("atak/enabled", on->isChecked());
+        st.setValue("atak/port", port->value());
+        m_cot->setEnabled(false);
+        m_cot->setPort(port->value());
+        if (on->isChecked()) {
+            doExport();                 // first activation: folder, files, steps
+            m_cot->setEnabled(true);
+        }
+        refresh();
+    };
+    connect(on, &QCheckBox::toggled, &dlg, apply);
+    connect(port, &QSpinBox::editingFinished, &dlg, apply);
+    connect(browse, &QPushButton::clicked, &dlg, pickDir);
+    connect(exp, &QPushButton::clicked, &dlg, doExport);
+    connect(m_cot, &CotBridge::clientsChanged, &dlg, refresh);
 
     refresh();
     dlg.exec();
@@ -1920,10 +2237,13 @@ QString MainWindow::companionStyle() const
         "QTableWidget { background: %2; border: 1px solid %5; color: %3; gridline-color: %5; }"
         "QTableWidget::item:selected { background: #1f8f4a; color: #fff; }"
         "QHeaderView::section { background: %6; color: %3; border: 1px solid %5; padding: 4px; }"
-        "QLineEdit, QComboBox, QSpinBox { background: %4; border: 1px solid %5; padding: 6px; color: %3; font-size: %8px; }"
+        // Inputs get a FIXED #888 border (never the theme border token): the Dark
+        // border is #222 on #1a1a1a — invisible. Same trap as the checkbox below.
+        "QLineEdit, QComboBox, QSpinBox { background: %4; border: 1px solid #888; padding: 6px; color: %3; font-size: %8px; }"
+        "QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #FFA500; }"
         "QCheckBox { background: transparent; spacing: 8px; }"
-        "QCheckBox::indicator { width: 16px; height: 16px; border: 1px solid %5; background: %4; }"
-        "QCheckBox::indicator:checked { background: #1f8f4a; border: 1px solid #27a85a; }"
+        "QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #888; border-radius: 3px; background: %4; }"
+        "QCheckBox::indicator:checked { background: #1f8f4a; border: 2px solid #4ade80; }"
         "QComboBox QAbstractItemView { background: %2; color: %3; selection-background-color: #1f8f4a; }"
         "QPushButton { background: #1f8f4a; border: none; padding: 6px 12px; color: #fff; font-weight: bold; font-size: %7px; }"
         "QPushButton:hover, QPushButton:checked { background: #27a85a; }"
@@ -1937,7 +2257,8 @@ void MainWindow::applyThemeToCompanions()
     const bool dark = (m_themeName != "Light");
     if (m_mail)    m_mail->setStyleSheet(companionStyle());
     if (m_keysWin) m_keysWin->setStyleSheet(companionStyle());
-    if (m_netmap)  m_netmap->applyTheme(dark);   // the map owns its own themed styling
+    if (m_netmap)  m_netmap->applyTheme(dark);   // the graph owns its own themed styling
+    if (m_mapWin)  m_mapWin->applyTheme(dark);
 }
 
 void MainWindow::applyTabColors()
@@ -2040,7 +2361,19 @@ void MainWindow::clearRoomColor()
 
 void MainWindow::loadSettings()
 {
-    QSettings s("LiaisonOS", "QtChattervox");
+    // ALL settings live in the one default file (LiaisonOS/Mesh25.conf) — the
+    // same file as the station SSID and map options, the one that survives a
+    // LiaisonOS Live reboot. Theme/colors/beacons used to sit in the legacy
+    // QtChattervox.conf (carried over from the old GUI) and were lost on every
+    // Live boot. One-time migration: pull the legacy values in, then never
+    // read the old file again (it is left in place).
+    QSettings s;
+    if (!s.contains("theme")) {
+        QSettings old("LiaisonOS", "QtChattervox");
+        const QStringList legacy = old.allKeys();
+        for (const QString &k : legacy) s.setValue(k, old.value(k));
+        if (!legacy.isEmpty()) s.sync();
+    }
     m_themeName = s.value("theme", "Dark").toString();
     m_fontSize  = s.value("fontSize", 15).toInt();
     const QString tc = s.value("customText").toString();
@@ -2052,6 +2385,9 @@ void MainWindow::loadSettings()
     m_beaconInterval = s.value("beaconInterval", 15).toInt();
     m_beaconText     = s.value("beaconText", "QRV").toString();
     m_beaconAtStart  = s.value("beaconAtStart", false).toBool();
+    m_beaconSmart    = s.value("beaconSmart", false).toBool();
+    m_beaconMoveM    = s.value("beaconMoveM", 100).toInt();
+    m_beaconMinS     = s.value("beaconMinS", 30).toInt();
     m_parkHostEnabled = s.value("parkHostEnabled", false).toBool();
 
     s.beginGroup("roomColors");
@@ -2068,7 +2404,7 @@ void MainWindow::loadSettings()
 
 void MainWindow::saveSettings()
 {
-    QSettings s("LiaisonOS", "QtChattervox");
+    QSettings s;   // the default LiaisonOS/Mesh25.conf — see loadSettings()
     s.setValue("theme", m_themeName);
     s.setValue("fontSize", m_fontSize);
     s.setValue("customText", m_customText.isValid() ? m_customText.name() : "");
@@ -2085,6 +2421,9 @@ void MainWindow::saveSettings()
     s.setValue("beaconInterval", m_beaconInterval);
     s.setValue("beaconText", m_beaconText);
     s.setValue("beaconAtStart", m_beaconAtStart);
+    s.setValue("beaconSmart", m_beaconSmart);
+    s.setValue("beaconMoveM", m_beaconMoveM);
+    s.setValue("beaconMinS", m_beaconMinS);
     s.setValue("parkHostEnabled", m_parkHostEnabled);
 }
 
@@ -2221,6 +2560,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
     saveHistory();   // persist transcripts so rooms come back on next launch
     // Close companion windows (the net map is parentless) so they don't linger.
     if (m_netmap)  m_netmap->close();
+    if (m_mapWin)  m_mapWin->close();
     if (m_mail)    m_mail->close();
     if (m_range)   m_range->close();
     if (m_keysWin) m_keysWin->close();
@@ -2286,6 +2626,7 @@ void MainWindow::initBackend()
     m_engine = new MeshEngine(m_tnc, m_ks, this);
     m_engine->setIdentity(base, m_ssid);
     connect(m_engine, &MeshEngine::engineEvent, this, &MainWindow::onEngineEvent);
+    if (m_cot) m_cot->setEngine(m_engine);   // ATAK chat goes on RF through the engine
 
     appendSystem("CQ", QString("Opening TNC: %1").arg(m_kissDevice));
     connect(m_tnc, &KissTnc::frameReceived, this, [this]() { kissRadioHeard(); });
@@ -2605,6 +2946,9 @@ void MainWindow::onEngineEvent(const QString &type, const QVariantMap &data)
 
 void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
 {
+    // WX room lines — ours, received, gap-recovered — feed the alert
+    // service's on-air suppression (an alert already heard is never re-sent).
+    if (m_wx) m_wx->observe(type, o);
 #ifdef MESH25_DRILL
     // Stress test, same standard as a drill: roll ONE station; every station
     // that has the stress file loaded starts on hearing the first STRESS line.
@@ -2612,6 +2956,101 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         startStress();
     if (m_stressFile) stressLog(type, o);
 #endif
+    // --- APRS interop events (PLAN-aprs.md). The tab appears on the FIRST
+    // packet heard and not a moment before: a net with no APRS around never
+    // shows anything APRS. ---------------------------------------------------
+    if (type.startsWith(QLatin1String("aprs-"))) {
+        auto aprsTab = [this]() {
+            if (!m_logs.contains("APRS")) {
+                ensureTab("APRS", "APRS", true);
+                appendSystem("APRS",
+                    "APRS stations heard on this frequency. Their traffic is UNSIGNED "
+                    "plain text — no Mesh25 keys, no verification. To message one, "
+                    "start your line with its callsign:  VA2GWM-1 your text");
+            }
+        };
+        if (type == "aprs-pos") {
+            const QString call = o.value("call").toString();
+            if (call.isEmpty()) return;
+            QVariantMap st;
+            st.insert("lat", o.value("lat").toDouble());
+            st.insert("lon", o.value("lon").toDouble());
+            st.insert("comment", o.value("comment").toString());
+            st.insert("symbol", o.value("symbol").toString());
+            st.insert("ms", QDateTime::currentMSecsSinceEpoch());
+            const bool fresh = !m_aprsStations.contains(call);
+            m_aprsStations.insert(call, st);
+            aprsTab();
+            QString line = QString("%1 · %2, %3").arg(call)
+                .arg(o.value("lat").toDouble(), 0, 'f', 5)
+                .arg(o.value("lon").toDouble(), 0, 'f', 5);
+            if (o.value("speed").toDouble(-1) >= 0.5)
+                line += QString(" · %1 kn").arg(o.value("speed").toDouble(), 0, 'f', 0);
+            if (!o.value("comment").toString().isEmpty())
+                line += " · " + o.value("comment").toString();
+            if (fresh) line += "   — new APRS station, now on the map";
+            appendSystem("APRS", line);
+            pushNetMap();
+            return;
+        }
+        if (type == "aprs-msg") {
+            aprsTab();
+            const bool forUs = o.value("forUs").toBool();
+            const QString meta = o.value("bulletin").toBool() ? "APRS bulletin"
+                               : forUs ? "APRS — to you, ack sent"
+                                       : "APRS — to " + o.value("to").toString();
+            appendMessage("APRS", o.value("from").toString(),
+                          o.value("text").toString(), meta, false);
+            return;
+        }
+        if (type == "aprs-msg-sent") {
+            aprsTab();
+            if (o.value("try").toInt() <= 1)
+                appendMessage("APRS", m_me,
+                    QString("→ %1: %2").arg(o.value("to").toString(),
+                                            o.value("text").toString()),
+                    "APRS — waiting for ack", true);
+            else
+                appendSystem("APRS", QString("still no ack from %1 — try %2/3")
+                    .arg(o.value("to").toString()).arg(o.value("try").toInt()));
+            return;
+        }
+        if (type == "aprs-msg-acked") {
+            appendSystem("APRS", QString("✔ %1 acknowledged your message")
+                                     .arg(o.value("to").toString()));
+            return;
+        }
+        if (type == "aprs-msg-rejected") {
+            appendSystem("APRS", QString("✖ %1 REJECTED your message")
+                                     .arg(o.value("to").toString()));
+            return;
+        }
+        if (type == "aprs-ack-unmatched") {
+            aprsTab();
+            appendSystem("APRS", QString("%1 sent %2 '%3' but no message of "
+                "ours is waiting for it (a late ack, or an id form the match "
+                "missed — report it)")
+                .arg(o.value("from").toString(),
+                     o.value("rej").toBool() ? "a REJECT" : "an ack",
+                     o.value("id").toString()));
+            return;
+        }
+        if (type == "aprs-msg-failed") {
+            aprsTab();
+            appendSystem("APRS", QString("✖ to %1: %2 — \"%3\"")
+                .arg(o.value("to").toString(), o.value("why").toString(),
+                     o.value("text").toString()));
+            return;
+        }
+        if (type == "aprs-raw") {
+            aprsTab();
+            appendSystem("APRS", QString("%1 status: %2")
+                .arg(o.value("call").toString(), o.value("text").toString()));
+            return;
+        }
+        if (type == "aprs-state") return;   // our own switch echoed back
+    }
+
     if (type == "ready") {
         // The radio's frame limit, from the mode (--max-frame / MESH25_MAX_FRAME).
         if (const int mf = qEnvironmentVariableIntValue("MESH25_MAX_FRAME"); mf > 0)
@@ -2627,6 +3066,10 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         setStatus(QString("Ready as %1%2")
                       .arg(m_me, signing ? "  (signing on)" : "  (unsigned)"), "#4ade80");
         if (m_remote) m_remote->setIdentity(m_me, myGrid());
+        if (m_cot) {
+            m_cot->setLocalCall(m_me, !m_me.isEmpty() && !m_me.startsWith("N0CALL"));
+            feedCot();
+        }
 #ifdef MESH25_NOBEACONS
         drillLog("drill build: automatic beacons OFF (--nobeacons) - Ctrl+B / scenario cues only");
 #endif
@@ -2655,6 +3098,14 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
             pc.insert("enabled", true);
             engineCommand(pc);
         }
+        // APRS interop survives a bridge (re)spawn the same way.
+        if (m_aprsOn)
+            engineCommand(QJsonObject{ {"type", "aprs"}, {"on", true} });
+        // WX alert service enabled: this station serves the WX room.
+        if (m_wx && m_wx->enabled()) {
+            m_wx->setJitterSeed(m_me);
+            joinRoom(QStringLiteral("WX"));
+        }
     }
     else if (type == "beacon") {
         const QString from = o.value("from").toString();
@@ -2665,11 +3116,30 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         for (const QJsonValue &v : na) neigh << v.toString();
         if (!from.isEmpty() && from != m_me) {
             upsertStation(from, text, grid, neigh);
-            if (m_netmap && m_netmap->isVisible()) pushNetMap();
+            pushNetMap();   // even with the map CLOSED: the hidden window records
+                        // trails (walk 2026-12-13 was lost to the old gate)
         }
     }
     else if (type == "beacon-sent") {
         // our own beacon went out — no roster entry (we don't list ourselves)
+    }
+    else if (type == "objects") {
+        // SAR objects, the full list (engine-owned store): map markers + ATAK.
+        m_mapObjects = o.value("list").toArray().toVariantList();
+        if (m_netmap) m_netmap->setObjects(m_mapObjects);
+        if (m_mapWin) m_mapWin->setObjects(m_mapObjects);
+        if (m_cot) m_cot->setObjects(m_mapObjects);
+    }
+    else if (type == "object-heard") {
+        appendSystem("CQ", QString("⌖ SAR object reported by %1: %2 (%3) at %4, %5")
+            .arg(o.value("foundBy").toString(), o.value("type").toString(),
+                 o.value("category").toString(),
+                 QString::number(o.value("lat").toDouble(), 'f', 5),
+                 QString::number(o.value("lon").toDouble(), 'f', 5)));
+    }
+    else if (type == "object-deleted") {
+        appendSystem("CQ", QString("⌖ SAR object deleted by %1")
+            .arg(o.value("by").toString()));
     }
     else if (type == "grid") {
         // A station's position learned through the net (a neighbour's beacon
@@ -2677,7 +3147,8 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         m_reportedGrid.insert(o.value("call").toString().toUpper(),
                               o.value("grid").toString());
         refreshRoster();
-        if (m_netmap && m_netmap->isVisible()) pushNetMap();
+        pushNetMap();   // even with the map CLOSED: the hidden window records
+                        // trails (walk 2026-12-13 was lost to the old gate)
     }
     else if (type == "cluster-roster") {
         // The other band's stations: on this roster too — ONE station, one view.
@@ -2686,7 +3157,8 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
             upsertStation(st.value("call").toString(), QStringLiteral("(other band)"),
                           st.value("grid").toString(), QStringList());
         }
-        if (m_netmap && m_netmap->isVisible()) pushNetMap();
+        pushNetMap();   // even with the map CLOSED: the hidden window records
+                        // trails (walk 2026-12-13 was lost to the old gate)
     }
     else if (type == "cluster-bridged") {
         ++m_clusterBridged;
@@ -3074,6 +3546,10 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString display = (kind == "dm") ? from : roomDisplay(channel);
         ensureTab(channel, display, /*closable=*/ !m_defaultCodes.contains(channel));
 
+        // Echo ROOM chat into TAK GeoChat (DMs stay private, never shown to
+        // the tablets); sendChat self-gates on a device being connected.
+        if (m_cot && kind != "dm") m_cot->sendChat(from.toUpper(), msg);
+
         // A late line shows when its author said it, not when it was recovered.
         const qint64 saidAt = (qint64) o.value("sent").toDouble();
         QString meta = (o.value("late").toBool() && saidAt > 0
@@ -3148,6 +3624,10 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString msg     = o.value("message").toString();
         const QString channel = o.value("channel").toString();
         ensureTab(channel, roomDisplay(channel), /*closable=*/ !m_defaultCodes.contains(channel));
+        // Our own room chat shows on the tablets too (the bridge's loop guard
+        // eats the echo of a line the ATAK operator just typed).
+        if (m_cot && o.value("kind").toString() != "dm" && !msg.isEmpty())
+            m_cot->sendChat(m_me.toUpper(), msg);
         const QString qid = o.value("qid").toString();
         if (!qid.isEmpty()) {                 // a held line has gone out: drop its "waiting" copy
             for (auto it = m_history.begin(); it != m_history.end(); ++it)
@@ -3298,7 +3778,8 @@ void MainWindow::showQrt(const QString &from, const QStringList &channels)
         st->qrt = true;
         st->qrtAt = now;
         refreshRoster();
-        if (m_netmap && m_netmap->isVisible()) pushNetMap();
+        pushNetMap();   // even with the map CLOSED: the hidden window records
+                        // trails (walk 2026-12-13 was lost to the old gate)
     }
 }
 
@@ -3509,6 +3990,32 @@ void MainWindow::sendCurrent()
         m_input->clear();
         return;
     }
+    // APRS tab: the first word is the HT the message goes to (APRS has an
+    // addressee INSIDE the message, no rooms) — "VA2GWM-1 meet at the CP".
+    if (to == QLatin1String("APRS")) {
+        const int sp = text.indexOf(' ');
+        const QString dest = sp > 0 ? text.left(sp).toUpper() : QString();
+        static const QRegularExpression callRx(
+            QStringLiteral("^[A-Z0-9]{3,7}(-\\d{1,2})?$"));
+        if (sp <= 0 || !callRx.match(dest).hasMatch()) {
+            appendSystem("APRS", "To message an APRS station, start the line "
+                                 "with its callsign:  VA2GWM-1 your text");
+            return;
+        }
+        const QString body = text.mid(sp + 1).trimmed();
+        // The APRS spec caps a message at 67 characters. Refuse loudly —
+        // a silent cut would hand the HT half a sentence.
+        if (body.size() > 67) {
+            appendSystem("APRS", QString("APRS messages carry at most 67 "
+                "characters — this one is %1. Shorten it and send again.")
+                .arg(body.size()));
+            return;
+        }
+        engineCommand(QJsonObject{ {"type", "aprs-msg"}, {"to", dest},
+                                   {"text", body} });
+        m_input->clear();
+        return;
+    }
     if (m_tabRelay.contains(to) && directConfirmed(to))
         setTabRelay(to, QString());           // it hears us now: go direct
     if (isRoomTab(to)) {
@@ -3672,8 +4179,27 @@ void MainWindow::startBeaconIfEnabled()
     // except while a stress test runs (they would skew the measurement).
     if (drillActive()) return;
 #endif
-    if (!m_beaconEnabled || !m_ready || !m_engine)
+    if (!m_beaconEnabled || !m_ready || !m_engine) {
+        if (m_smartBeacon) m_smartBeacon->stop();
         return;
+    }
+    if (m_beaconSmart) {
+        // Smart move beaconing: the GUI owns the schedule (the GPS lives
+        // here) — keep the engine's own periodic timer OFF and run the 5 s
+        // move/park checker instead. First beacon announces right away.
+        QJsonObject stop; stop.insert("type", "beacon"); stop.insert("action", "stop");
+        engineCommand(stop);
+        if (!m_smartBeacon) {
+            m_smartBeacon = new QTimer(this);
+            m_smartBeacon->setInterval(5000);
+            connect(m_smartBeacon, &QTimer::timeout, this, &MainWindow::smartBeaconTick);
+        }
+        m_smartBeacon->start();
+        if (!m_lastBeaconMs) beaconNow();
+        m_beaconUsedGps = gpsFixFresh();
+        return;
+    }
+    if (m_smartBeacon) m_smartBeacon->stop();
     QJsonObject cmd;
     cmd.insert("type", "beacon");
     cmd.insert("action", "start");
@@ -3687,6 +4213,38 @@ void MainWindow::startBeaconIfEnabled()
     cmd.insert("gpsTime", gpsFixFresh());   // Slice 7: GPS → aligned-slot beacons
     engineCommand(cmd);
     m_beaconUsedGps = gpsFixFresh();
+}
+
+// The smart-beacon clock, every 5 s while enabled:
+//   MOVING — moved >= m_beaconMoveM metres since the last beacon AND at least
+//            m_beaconMinS seconds have passed (the floor that stops a 100 m
+//            rule from beaconing every 3.6 s at highway speed) → beacon.
+//   PARKED — no (usable) movement: the classic interval decides, same as the
+//            engine's own timer would.
+void MainWindow::smartBeaconTick()
+{
+    if (!m_beaconEnabled || !m_beaconSmart || !m_ready || !m_engine) return;
+    if (drillActive()) return;
+#ifdef MESH25_NOBEACONS
+    return;
+#endif
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!m_lastBeaconMs) { beaconNow(); return; }
+    const qint64 since = now - m_lastBeaconMs;
+    bool due = since >= (qint64) m_beaconInterval * 60000;       // parked fallback
+    if (!due && since >= (qint64) m_beaconMinS * 1000) {
+        double la = 0, lo = 0;
+        if (myPreciseLatLon(la, lo)) {
+            if (!m_lastBeaconPosOk) {
+                due = true;                   // first fix after a blind beacon
+            } else {
+                const double movedM =
+                    Geo::distanceKm(m_lastBeaconLat, m_lastBeaconLon, la, lo) * 1000.0;
+                due = movedM >= (double) m_beaconMoveM;
+            }
+        }
+    }
+    if (due) beaconNow();
 }
 
 bool MainWindow::drillActive() const
@@ -3704,35 +4262,113 @@ void MainWindow::toggleBeacon(bool on)
     saveSettings();
     if (on) {
         startBeaconIfEnabled();
-        setStatus(QString("Beaconing every %1 min: \"%2\"").arg(m_beaconInterval).arg(m_beaconText), "#4ade80");
-    } else if (m_engine) {
-        QJsonObject cmd; cmd.insert("type", "beacon"); cmd.insert("action", "stop");
-        engineCommand(cmd);
+        setStatus(m_beaconSmart
+            ? QString("Beaconing: every %1 m on the move (min %2 s), every %3 min parked")
+                  .arg(m_beaconMoveM).arg(m_beaconMinS).arg(m_beaconInterval)
+            : QString("Beaconing every %1 min: \"%2\"").arg(m_beaconInterval).arg(m_beaconText),
+            "#4ade80");
+    } else {
+        if (m_smartBeacon) m_smartBeacon->stop();
+        if (m_engine) {
+            QJsonObject cmd; cmd.insert("type", "beacon"); cmd.insert("action", "stop");
+            engineCommand(cmd);
+        }
         setStatus("Beacon off", "#888");
     }
 }
 
-void MainWindow::setBeaconInterval()
+// ONE place for everything beacon: text, parked interval, startup, and the
+// smart move rules. (Replaced the four separate menu entries.)
+void MainWindow::openBeaconDialog()
 {
-    bool ok = false;
-    const int v = QInputDialog::getInt(this, "Beacon interval",
-        "Minutes between beacons (5–60):", m_beaconInterval, 5, 60, 1, &ok);
-    if (!ok) return;
-    m_beaconInterval = v;
-    saveSettings();
-    if (m_beaconEnabled) startBeaconIfEnabled();   // re-arm with new interval
-}
+    QDialog dlg(this);
+    dlg.setWindowTitle("Mesh25 — Beacon settings");
+    dlg.setStyleSheet(companionStyle());
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
 
-void MainWindow::setBeaconText()
-{
-    bool ok = false;
-    const QString t = QInputDialog::getText(this, "Beacon text",
-        "Short presence text (e.g. QRV, QTH, freq):",
-        QLineEdit::Normal, m_beaconText, &ok).trimmed();
-    if (!ok) return;
-    m_beaconText = t.isEmpty() ? "QRV" : t;
+    QCheckBox *on = new QCheckBox("Enable beacon", &dlg);
+    on->setChecked(m_beaconEnabled);
+    lay->addWidget(on);
+
+    QFormLayout *form = new QFormLayout();
+    QLineEdit *text = new QLineEdit(m_beaconText, &dlg);
+    text->setPlaceholderText("short presence text — QRV, QTH, freq…");
+    form->addRow("Beacon text:", text);
+    QSpinBox *interval = new QSpinBox(&dlg);
+    interval->setRange(5, 60);
+    interval->setValue(m_beaconInterval);
+    interval->setSuffix(" min");
+    interval->setToolTip("Time between beacons when parked (and the only clock "
+                         "when smart move beaconing is off).");
+    form->addRow("Interval (parked):", interval);
+    lay->addLayout(form);
+
+    QCheckBox *atStart = new QCheckBox("Send one beacon on startup", &dlg);
+    atStart->setChecked(m_beaconAtStart);
+    lay->addWidget(atStart);
+
+    QCheckBox *smart = new QCheckBox("Smart move beaconing (needs GPS)", &dlg);
+    smart->setChecked(m_beaconSmart);
+    smart->setToolTip("Beacon by DISTANCE while moving, by TIME while parked.");
+    lay->addWidget(smart);
+
+    QFormLayout *sform = new QFormLayout();
+    QSpinBox *moveM = new QSpinBox(&dlg);
+    moveM->setRange(25, 5000);
+    moveM->setValue(m_beaconMoveM);
+    moveM->setSuffix(" m");
+    sform->addRow("Beacon after moving:", moveM);
+    QSpinBox *minS = new QSpinBox(&dlg);
+    minS->setRange(10, 600);
+    minS->setValue(m_beaconMinS);
+    minS->setSuffix(" s");
+    minS->setToolTip("The floor between move-beacons: at highway speed a 100 m "
+                     "rule alone would transmit every few seconds.");
+    sform->addRow("…but never more often than:", minS);
+    lay->addLayout(sform);
+
+    QLabel *hint = new QLabel(&dlg);
+    hint->setWordWrap(true);
+    auto updateHint = [hint, moveM, minS, interval, smart] {
+        hint->setText(smart->isChecked()
+            ? QString("<i>Moving: a beacon every %1 m, at most one per %2 s. "
+                      "Parked: one every %3 min.</i>")
+                  .arg(moveM->value()).arg(minS->value()).arg(interval->value())
+            : QString("<i>One beacon every %1 min, moving or not.</i>")
+                  .arg(interval->value()));
+    };
+    updateHint();
+    connect(smart, &QCheckBox::toggled, &dlg, updateHint);
+    connect(moveM, QOverload<int>::of(&QSpinBox::valueChanged), &dlg, updateHint);
+    connect(minS,  QOverload<int>::of(&QSpinBox::valueChanged), &dlg, updateHint);
+    connect(interval, QOverload<int>::of(&QSpinBox::valueChanged), &dlg, updateHint);
+    lay->addWidget(hint);
+
+    QDialogButtonBox *bb = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    lay->addWidget(bb);
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    m_beaconText     = text->text().trimmed().isEmpty() ? "QRV" : text->text().trimmed();
+    m_beaconInterval = interval->value();
+    m_beaconAtStart  = atStart->isChecked();
+    m_beaconSmart    = smart->isChecked();
+    m_beaconMoveM    = moveM->value();
+    m_beaconMinS     = minS->value();
     saveSettings();
-    if (m_beaconEnabled) startBeaconIfEnabled();   // re-arm + beacon now with new text
+    if (m_beaconToggleAction && m_beaconToggleAction->isChecked() != on->isChecked()) {
+        m_beaconToggleAction->setChecked(on->isChecked());   // triggers toggleBeacon()
+    } else if (m_beaconEnabled) {
+        startBeaconIfEnabled();          // re-arm with the new text/intervals/mode
+        setStatus(m_beaconSmart
+            ? QString("Beaconing: every %1 m on the move (min %2 s), every %3 min parked")
+                  .arg(m_beaconMoveM).arg(m_beaconMinS).arg(m_beaconInterval)
+            : QString("Beaconing every %1 min: \"%2\"").arg(m_beaconInterval).arg(m_beaconText),
+            "#4ade80");
+    }
 }
 
 void MainWindow::beaconNow()
@@ -3752,13 +4388,14 @@ void MainWindow::beaconNow()
     }
     engineCommand(cmd);
     setStatus(QString("Beacon sent: \"%1\"").arg(m_beaconText), "#4ade80");
+    // Smart beaconing measures movement FROM the last beacon, whoever sent it
+    // (button, remote head, or the smart clock itself).
+    m_lastBeaconMs = QDateTime::currentMSecsSinceEpoch();
+    double bla = 0, blo = 0;
+    m_lastBeaconPosOk = myPreciseLatLon(bla, blo);
+    if (m_lastBeaconPosOk) { m_lastBeaconLat = bla; m_lastBeaconLon = blo; }
 }
 
-void MainWindow::toggleBeaconAtStart(bool on)
-{
-    m_beaconAtStart = on;
-    saveSettings();
-}
 
 void MainWindow::requestParkedMail()
 {
@@ -3984,7 +4621,7 @@ void MainWindow::markHeard(const QString &call)
     st.lastHeard = QDateTime::currentDateTime();
     st.qrt = false;
     refreshRoster();
-    if (m_netmap && m_netmap->isVisible())
+    if ((m_netmap && m_netmap->isVisible()) || (m_mapWin && m_mapWin->isVisible()))
         pushNetMap();
 }
 
@@ -4190,6 +4827,11 @@ void MainWindow::onTabChanged(int index)
     const QString key = w ? w->property("channel").toString() : QString();
     if (!key.isEmpty() && m_display.contains(key))
         m_tabs->setTabText(index, m_display.value(key));
+    // The APRS tab's input wants an addressee first — say so where the
+    // operator is about to type.
+    m_input->setPlaceholderText(key == QLatin1String("APRS")
+        ? QStringLiteral("CALLSIGN message   e.g.  VA2GWM-1 QSL, meet at the CP")
+        : QString());
     m_input->setFocus();
 }
 

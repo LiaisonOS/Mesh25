@@ -58,6 +58,17 @@ public:
     // One tile as a QImage (slippy XYZ), null when the cache has no such tile.
     QImage tile(const QString &file, int z, int x, int y) const;
 
+    // OPERATOR-ordered repair: delete every stored tile of one provider's
+    // cache (the file stays, YAAC's open handles stay valid). This is the
+    // only way tiles ever leave a cache — there is no automatic expiry.
+    bool wipeCache(const QString &file, QString *err = nullptr);
+
+    // OPERATOR-ordered recovery for a cache that cannot be written (corrupt,
+    // unopenable): the broken file is RENAMED aside (.broken-<timestamp>),
+    // never deleted — the operator decides its fate — and a fresh db is
+    // created by the fetcher on its next store.
+    bool recreateCache(const QString &file, QString *err = nullptr);
+
     // Zoom range of a provider. false if the file is unknown.
     bool zoomRange(const QString &file, int &minZ, int &maxZ) const;
     // Zoom levels this cache actually holds tiles for (ascending; empty when
@@ -67,6 +78,9 @@ public:
     // Web-mercator: fractional tile coordinate at a zoom level.
     static double lonToTileX(double lon, int z);
     static double latToTileY(double lat, int z);
+    // ... and back: geographic position of a fractional tile coordinate.
+    static double tileXToLon(double x, int z);
+    static double tileYToLat(double y, int z);
 
 private:
     QList<CacheSource>              m_cache;

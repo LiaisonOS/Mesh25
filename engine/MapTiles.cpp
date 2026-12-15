@@ -7,6 +7,7 @@
 
 #include "MapTiles.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -16,6 +17,7 @@
 #include <QSet>
 #include <QtGlobal>
 #include <QSqlDatabase>
+#include <QSqlError>
 #include <QSqlQuery>
 #include <QVariant>
 #include <algorithm>
@@ -241,6 +243,47 @@ int MapTiles::tileSize(const QString &file) const
     return size;
 }
 
+bool MapTiles::wipeCache(const QString &file, QString *err)
+{
+    const QString conn = openConn(file);
+    if (conn.isEmpty()) {
+        if (err) *err = "cannot open " + file;
+        return false;
+    }
+    QSqlQuery q(QSqlDatabase::database(conn));
+    if (!q.exec("DELETE FROM tiles")) {
+        if (err) *err = q.lastError().text();
+        return false;
+    }
+    q.exec("VACUUM");    // give the freed space back to the filesystem
+    return true;
+}
+
+bool MapTiles::recreateCache(const QString &file, QString *err)
+{
+    // Close every connection THIS process holds on the file: our reader and
+    // the fetcher's writer (same naming scheme as TileFetcher::openStore —
+    // keep them in step).
+    const QString hash = QString::number(qHash(file), 16);
+    for (const QString &n : { "mapcache_" + hash, "tilefetch_" + hash })
+        if (QSqlDatabase::contains(n)) {
+            QSqlDatabase::database(n).close();
+            QSqlDatabase::removeDatabase(n);
+        }
+    m_conn.remove(file);
+    m_cacheTs.remove(file);
+    const QString broken = file + ".broken-"
+        + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss");
+    if (QFileInfo::exists(file) && !QFile::rename(file, broken)) {
+        if (err) *err = "cannot move the broken file aside (permissions?): " + file;
+        return false;
+    }
+    // Leftover journals belong to the broken db, not the fresh one.
+    QFile::rename(file + "-wal", broken + "-wal");
+    QFile::rename(file + "-journal", broken + "-journal");
+    return true;
+}
+
 QString MapTiles::openConn(const QString &file) const
 {
     auto it = m_conn.constFind(file);
@@ -274,6 +317,17 @@ double MapTiles::latToTileY(double lat, int z)
 {
     const double r = lat * M_PI / 180.0;
     return (1.0 - std::asinh(std::tan(r)) / M_PI) / 2.0 * std::pow(2.0, z);
+}
+
+double MapTiles::tileXToLon(double x, int z)
+{
+    return x / std::pow(2.0, z) * 360.0 - 180.0;
+}
+
+double MapTiles::tileYToLat(double y, int z)
+{
+    const double n = M_PI - 2.0 * M_PI * y / std::pow(2.0, z);
+    return 180.0 / M_PI * std::atan(std::sinh(n));
 }
 
 bool MapTiles::zoomRange(const QString &file, int &minZ, int &maxZ) const

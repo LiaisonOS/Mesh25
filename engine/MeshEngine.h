@@ -57,6 +57,19 @@ private:
     void sendPaced(const QString &dest, const QString &payload, bool urgent);
     void pacedAttempt(struct PacedState *st);                         // quiet-hold-off retry step
 
+    // --- APRS interop (PLAN-aprs.md): hear the HTs on our frequency ---
+    // APRS stations are guests, never mesh members: their frames reach
+    // handleAprs only (events to the GUI), never processMessage, and their
+    // calls never enter m_heard / beacons / routes.
+    void handleAprs(const QString &src, const QString &dest, const QByteArray &info);
+    void aprsRawSend(const QByteArray &info);        // plain AX.25 UI, tocall APZM25
+    void aprsTick();                                 // message retry clock
+    bool m_aprsOn = false;                           // operator switch, OFF by default
+    struct AprsOut { QString to, text, id; int tries = 0; qint64 nextMs = 0; };
+    QList<AprsOut> m_aprsOut;                        // sent, waiting for ack
+    int     m_aprsSeq = 0;                           // message id counter {01..
+    QTimer *m_aprsTimer = nullptr;
+
     // --- receive path ---
     void processMessage(const QString &fromStr, const QString &toCall,
                         const QString &message, const QString &verification,
@@ -146,6 +159,29 @@ private:
     int  beaconIntervalMs();
     int  beaconSlotDelayMs() const;
     quint32 beaconPhase() const;
+
+    // --- SAR objects: operator-placed evidence markers, shared on the air ---
+    // Broadcast to OBJ once when placed; the FINDER re-announces one of its own
+    // objects per beacon cycle (late joiners), a station in relay position
+    // passes the exact signed frame on once (hidden stations), and a delete is
+    // a tombstone so a later re-announce can never resurrect it.
+    struct SarObj { QString id, category, type, foundBy, notes;
+                    double lat = 0, lon = 0; qint64 ts = 0;
+                    // Placed at THIS station → we re-announce it for late joiners.
+                    // foundBy is only the finder LABEL (an ATAK user's callsign may
+                    // not be a station on the net). Local flag, never on the wire.
+                    bool mine = false; };
+    QHash<QString, SarObj>  m_objects;     // id -> object (everyone's)
+    QHash<QString, qint64>  m_objTombs;    // deleted id -> when
+    QHash<QString, bool>    m_objRelay;    // armed relays; overhearing a copy stands down
+    int  m_objAnnCursor = 0;               // own-object re-announce round robin
+    void loadObjects();
+    void saveObjects() const;
+    void emitObjects();
+    void txObject(const SarObj &o);
+    void handleObject(const QString &fromStr, const QString &message, const QByteArray &info);
+    void planObjRelay(const QString &key, const QString &fromStr, const QByteArray &info);
+    void announceOwnObject();
 
     // --- cluster (PLAN-cluster.md): two rigs, two bands, ONE station ---
     // Frames cross the LAN bridge byte-identical (signatures stay valid) and
