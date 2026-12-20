@@ -5,6 +5,7 @@
 //
 
 #include "MailWindow.h"
+#include "Theme.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -49,8 +50,8 @@ MailWindow::MailWindow(const QString &myCall, QWidget *parent)
     // Top-level window → no longer inherits the main window's stylesheet, so
     // re-apply the green button look here.
     setStyleSheet(
-        "QPushButton { background: #1f8f4a; border: none; padding: 6px 12px; color: #fff; }"
-        "QPushButton:hover { background: #27a85a; }"
+        "QPushButton { background: " + Mesh25Theme::mid() + "; border: none; padding: 6px 12px; color: #fff; }"
+        "QPushButton:hover { background: " + Mesh25Theme::accent() + "; }"
         "QPushButton:disabled { background: #555; color: #999; }");
 
     QVBoxLayout *root = new QVBoxLayout(this);
@@ -430,7 +431,7 @@ void MailWindow::refresh()
             if (m.acked) {
                 it->setText(label + route + (m.parkHost.isEmpty() ? "   ✓ delivered"
                                                                   : "   ✓ picked up"));
-                it->setForeground(QColor("#4ade80"));
+                it->setForeground(QColor(Mesh25Theme::accent()));
             } else {
                 const QString pend = m.parkHost.isEmpty() ? "   ⏳ pending" : "   ⏳ awaiting pickup";
                 it->setText(label + route + pend

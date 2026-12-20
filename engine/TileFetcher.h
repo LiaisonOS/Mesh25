@@ -32,6 +32,9 @@ public:
     // disables fetching — a wall of 401s helps no one.
     void setSource(const MapTiles::CacheSource &src);
     bool canFetch() const { return m_ok; }
+    // Outstanding work (queued + in flight). The area pre-fetch uses it to
+    // feed tiles in without overrunning the bounded queue.
+    int  pending() const;
 
     // Queue one tile (deduped). force: fetch even if the server refused it
     // earlier this session — used by "re-download view" to replace tiles that

@@ -16,7 +16,7 @@ LIBS        += $$QTWEBSOCKETS_LIB
 
 # GUI (carried over from QtChattervox, backend swapped for the in-process engine)
 SOURCES += app/main.cpp app/MainWindow.cpp app/MailWindow.cpp app/NetMapWindow.cpp app/RangeTestWindow.cpp app/AudioLevels.cpp app/RawViewWindow.cpp app/TileSourcesDialog.cpp app/RemoteHead.cpp app/CotBridge.cpp app/TakIdentity.cpp app/ObjectManagerDialog.cpp app/WxService.cpp
-HEADERS += app/MainWindow.h app/MailWindow.h app/NetMapWindow.h app/RangeTestWindow.h app/AudioLevels.h app/Geo.h app/WindowMemory.h app/ChatOrder.h app/RawViewWindow.h app/TileSourcesDialog.h app/RemoteHead.h app/CotBridge.h app/TakIdentity.h app/ObjectManagerDialog.h app/WxService.h app/UtmGrid.h
+HEADERS += app/Theme.h app/MainWindow.h app/MailWindow.h app/NetMapWindow.h app/RangeTestWindow.h app/AudioLevels.h app/Geo.h app/WindowMemory.h app/ChatOrder.h app/RawViewWindow.h app/TileSourcesDialog.h app/RemoteHead.h app/CotBridge.h app/TakIdentity.h app/ObjectManagerDialog.h app/WxService.h app/UtmGrid.h
 
 # Native engine (no Node, no bridge)
 SOURCES += engine/Crypto.cpp engine/Compression.cpp engine/Packet.cpp \

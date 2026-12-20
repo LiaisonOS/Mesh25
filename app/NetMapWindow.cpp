@@ -6,6 +6,7 @@
 //
 
 #include "NetMapWindow.h"
+#include "Theme.h"
 #include "Geo.h"
 #include "SarCatalog.h"
 #include "ObjectManagerDialog.h"
@@ -58,6 +59,7 @@
 #include <QFileDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QSpinBox>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QListWidget>
@@ -749,6 +751,11 @@ NetMapWindow::NetMapWindow(QWidget *parent)
         m_tilesBtn->setChecked(!m_mapPinned.isEmpty());
     });
     bar->addWidget(m_tilesBtn);
+    QPushButton *dlAreaBtn = new QPushButton("⬇ Area", this);
+    dlAreaBtn->setToolTip("Download this area's map tiles for offline use (SHTF prep): "
+                          "the current view, zoomed in to the depth you choose.");
+    connect(dlAreaBtn, &QPushButton::clicked, this, [this]{ downloadArea(); });
+    bar->addWidget(dlAreaBtn);
     bar->addWidget(m_labelBtn);
     bar->addWidget(reflow);
     bar->addWidget(refresh);
@@ -998,7 +1005,7 @@ void NetMapWindow::drawTrails(int z, int ts)
                 : new QGraphicsEllipseItem(p.x() - 2, p.y() - 2, 4, 4);
             if (shaky) {
                 d->setBrush(Qt::NoBrush);
-                QPen wp(QColor("#FFA500"), 1.6);
+                QPen wp(QColor(Mesh25Theme::accent()), 1.6);
                 wp.setCosmetic(true);
                 d->setPen(wp);
             } else {
@@ -1041,7 +1048,7 @@ void NetMapWindow::drawObjects(int z, int ts)
         dia << QPointF(p.x(), p.y() - 7) << QPointF(p.x() + 7, p.y())
             << QPointF(p.x(), p.y() + 7) << QPointF(p.x() - 7, p.y());
         QGraphicsPolygonItem *d = new QGraphicsPolygonItem(dia);
-        d->setBrush(QBrush(QColor("#FFA500")));
+        d->setBrush(QBrush(QColor(Mesh25Theme::accent())));
         d->setPen(QPen(m_dark ? QColor("#14161A") : QColor("#ffffff"), 1.2));
         d->setZValue(-1.0);                       // over trails, under the pins
         d->setData(1, QStringLiteral("obj"));
@@ -1055,7 +1062,7 @@ void NetMapWindow::drawObjects(int z, int ts)
         const QRectF r = t->boundingRect().adjusted(-3, -1, 3, 1);
         QGraphicsRectItem *pill = new QGraphicsRectItem(r);
         pill->setBrush(QBrush(QColor(255, 213, 128, 230)));
-        pill->setPen(QPen(QColor("#FFA500"), 0.8));
+        pill->setPen(QPen(QColor(Mesh25Theme::accent()), 0.8));
         pill->setZValue(-1.0);
         t->setParentItem(pill);
         pill->setPos(p.x() - r.center().x(), p.y() + 10 - r.top());
@@ -1081,7 +1088,7 @@ void NetMapWindow::promptNewObject(double lat, double lon)
     dlg.setWindowTitle("Place SAR object");
     dlg.setStyleSheet("QComboBox, QLineEdit { border: 1px solid #888; border-radius: 3px;"
                       " padding: 3px; }"
-                      " QComboBox:focus, QLineEdit:focus { border: 1px solid #FFA500; }");
+                      " QComboBox:focus, QLineEdit:focus { border: 1px solid " + Mesh25Theme::accent() + "; }");
     QVBoxLayout *v = new QVBoxLayout(&dlg);
     QLabel *where = new QLabel(QString("Position: %1, %2")
         .arg(QString::number(lat, 'f', 5), QString::number(lon, 'f', 5)), &dlg);
@@ -1184,7 +1191,7 @@ void NetMapWindow::showObjectMarker(QGraphicsItem *it)
     path.addRoundedRect(QRectF(0, 0, boxW, boxH), 7, 7);
     ClosableBubble *box = new ClosableBubble(path, this);     // click anywhere → close
     box->setBrush(QBrush(m_dark ? QColor(18, 28, 22, 242) : QColor(255, 255, 255, 242)));
-    box->setPen(QPen(QColor("#FFA500"), 1.3));                // objects wear orange
+    box->setPen(QPen(QColor(Mesh25Theme::accent()), 1.3));                // objects wear orange
     txt->setParentItem(box);
     txt->setPos(pad, pad);
 
@@ -1250,7 +1257,7 @@ void NetMapWindow::showOperator(const QString &call)
     path.addRoundedRect(QRectF(0, 0, boxW, boxH), 7, 7);
     ClosableBubble *box = new ClosableBubble(path, this);     // click anywhere → close
     box->setBrush(QBrush(m_dark ? QColor(18, 28, 22, 242) : QColor(255, 255, 255, 242)));
-    box->setPen(QPen(QColor("#27a85a"), 1.3));
+    box->setPen(QPen(QColor(Mesh25Theme::accent()), 1.3));
     txt->setParentItem(box);
     txt->setPos(pad, pad);
 
@@ -1291,7 +1298,7 @@ void NetMapWindow::showTrailPoint(QGraphicsItem *dot)
         who = info.name.section(' ', 0, 0).toHtmlEscaped();   // the first name
     } else {
         const QString base = call.section('-', 0, 0).toUpper();   // QRZ wants no SSID
-        who = QString("<a style=\"color:#4ade80\" href=\"https://www.qrz.com/db/%1\">"
+        who = QString("<a style=\"color:" + Mesh25Theme::accent() + "\" href=\"https://www.qrz.com/db/%1\">"
                       "look up on QRZ.com</a>").arg(base);
     }
     const QString when = QDateTime::fromMSecsSinceEpoch(ms)
@@ -1304,8 +1311,8 @@ void NetMapWindow::showTrailPoint(QGraphicsItem *dot)
                  .arg(call.toHtmlEscaped(), who, when.toHtmlEscaped(),
                       where.toHtmlEscaped());
     if (dot->data(6).toBool())
-        html += QStringLiteral("<br><span style=\"color:#FFA500\">⚠ GPS was "
-                               "struggling here — position may be off</span>");
+        html += Mesh25Theme::themed(QStringLiteral("<br><span style=\"color:#FFA500\">⚠ GPS was "
+                               "struggling here — position may be off</span>"));
     txt->setHtml(html);
     QFont tf = txt->font(); tf.setPointSize(10); txt->setFont(tf);
     txt->setDefaultTextColor(m_dark ? QColor("#e8f5ee") : QColor("#141414"));
@@ -1356,7 +1363,7 @@ void NetMapWindow::showHoverCallsign(const QString &call, const QPointF &at)
     const QRectF r = t->boundingRect().adjusted(-4, -2, 4, 2);
     QGraphicsRectItem *pill = new QGraphicsRectItem(r);
     pill->setBrush(QBrush(QColor(255, 255, 255, 225)));
-    pill->setPen(QPen(QColor("#27a85a"), 0.8));
+    pill->setPen(QPen(QColor(Mesh25Theme::accent()), 0.8));
     pill->setZValue(6);
     pill->setPos(at.x() + 10, at.y() - r.height() - 10);
     t->setParentItem(pill);
@@ -1380,11 +1387,11 @@ void NetMapWindow::applyTheme(bool dark)
     setStyleSheet(QString(
         "QDialog, QWidget { background: %1; color: %2; }"
         "QLabel { background: transparent; color: %2; }"
-        "QPushButton { background: #1f8f4a; border: none; padding: 6px 12px; color: #fff; font-weight: bold; }"
-        "QPushButton:hover { background: #27a85a; }"
+        "QPushButton { background: " + Mesh25Theme::mid() + "; border: none; padding: 6px 12px; color: #fff; font-weight: bold; }"
+        "QPushButton:hover { background: " + Mesh25Theme::accent() + "; }"
         // An ACTIVE toggle wears the accent (field 2026-12-10): green = off,
         // orange = this tool is on right now.
-        "QPushButton:checked { background: #FFA500; color: #14161A; }"
+        "QPushButton:checked { background: " + Mesh25Theme::accent() + "; color: #14161A; }"
         "QPushButton:checked:hover { background: #ffb733; }"
         "QPushButton:disabled { background: #555; color: #999; }").arg(winBg, text));
     if (m_view)
@@ -1457,7 +1464,7 @@ void NetMapWindow::placeNodes(const QMap<QString, QPointF> &pos, bool attachedLa
         if (!pos.contains(n.call)) continue;
         NodeItem *node = new NodeItem(n.call, R, this, m_mapMode);   // push-pin on the map
         const qint64 ageMin = n.lastHeard ? (now - n.lastHeard) / 60000 : 0;
-        QColor fill = n.me ? QColor("#4ade80")
+        QColor fill = n.me ? QColor(Mesh25Theme::accent())
                     : n.twoHop ? QColor("#b085f5")            // reached through a relay
                     : ageMin < 10 ? QColor("#6cb6ff")
                     : ageMin < 30 ? QColor("#e0a33a")
@@ -1935,7 +1942,7 @@ void NetMapWindow::ensureViewportTiles()
                         "QProgressBar { background: rgba(20,20,20,160); color: #ffffff;"
                         "               border: 1px solid #666666; border-radius: 3px;"
                         "               font-size: 10px; }"
-                        "QProgressBar::chunk { background: #FFA500; border-radius: 2px; }");
+                        "QProgressBar::chunk { background: " + Mesh25Theme::accent() + "; border-radius: 2px; }");
                     m_fetchBar->setAttribute(Qt::WA_TransparentForMouseEvents);
                 }
                 m_fetchBar->setMaximum(qMax(1, total));
@@ -2391,7 +2398,7 @@ void NetMapWindow::showTrailsDialog()
         e->setStyleSheet(
             "QDateTimeEdit { border: 1px solid #888; border-radius: 3px;"
             "                padding: 2px 4px; }"
-            "QDateTimeEdit:focus { border: 1px solid #FFA500; }"
+            "QDateTimeEdit:focus { border: 1px solid " + Mesh25Theme::accent() + "; }"
             "QDateTimeEdit:disabled { border: 1px solid #555; }");
     }
     const bool rangeActive = m_trailFromMs > 0 && m_trailToMs > m_trailFromMs;
@@ -2816,6 +2823,127 @@ void NetMapWindow::showTilesetList()
 // Pan and resize fire continuously; doing SQLite reads + PNG decodes inline
 // stutters the GUI exactly while the operator is dragging. Coalesce into one
 // pass shortly after the view settles.
+// --------------------------------------------------------------------------
+// Offline AREA PRE-FETCH — pick the current view + a zoom depth, download every
+// covering tile into the shared cache (SHTF prep). Tiles are fed into the
+// bounded, OSM-polite fetcher a few at a time, refilled on a timer as it drains.
+// --------------------------------------------------------------------------
+void NetMapWindow::downloadArea()
+{
+    if (!m_mapMode || m_mapZoom < 0 || m_mapFile.isEmpty()) {
+        QMessageBox::information(this, tr("Download area"),
+            tr("Open the map on a tileset first.")); return;
+    }
+    if (!m_fetch || !m_fetch->canFetch()) {
+        QMessageBox::warning(this, tr("Download area"),
+            tr("No online tile source is available (check the Tiles dialog), "
+               "so this area can't be downloaded.")); return;
+    }
+    const int ts = m_mapTs, z0 = m_mapZoom;
+    const QRectF vp = m_view->mapToScene(m_view->viewport()->rect()).boundingRect();
+    const double lonW = MapTiles::tileXToLon(vp.left()   / ts, z0);
+    const double lonE = MapTiles::tileXToLon(vp.right()  / ts, z0);
+    const double latN = MapTiles::tileYToLat(vp.top()    / ts, z0);   // north/top
+    const double latS = MapTiles::tileYToLat(vp.bottom() / ts, z0);   // south/bottom
+    if (lonE <= lonW || latN <= latS) {
+        QMessageBox::information(this, tr("Download area"),
+            tr("The current view is empty — pan to the area first.")); return;
+    }
+    const int zMaxCap = qBound(z0, m_mapMaxZ > 0 ? m_mapMaxZ : 19, 19);
+
+    auto countTiles = [&](int zmax) {
+        long long total = 0;
+        for (int z = z0; z <= zmax; ++z) {
+            const int n = 1 << z;
+            const int x0 = qBound(0, (int)std::floor(MapTiles::lonToTileX(lonW, z)), n - 1);
+            const int x1 = qBound(0, (int)std::floor(MapTiles::lonToTileX(lonE, z)), n - 1);
+            const int y0 = qBound(0, (int)std::floor(MapTiles::latToTileY(latN, z)), n - 1);
+            const int y1 = qBound(0, (int)std::floor(MapTiles::latToTileY(latS, z)), n - 1);
+            total += (long long)(x1 - x0 + 1) * (y1 - y0 + 1);
+        }
+        return total;
+    };
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Download this area for offline use"));
+    QVBoxLayout *v = new QVBoxLayout(&dlg);
+    v->addWidget(new QLabel(
+        tr("Downloads every tile covering the current map view, from the\n"
+           "current zoom (%1) in to the depth you choose, into the offline cache.").arg(z0), &dlg));
+    QHBoxLayout *zr = new QHBoxLayout;
+    zr->addWidget(new QLabel(tr("Zoom in to level:"), &dlg));
+    QSpinBox *zspin = new QSpinBox(&dlg);
+    zspin->setRange(z0, zMaxCap);
+    zspin->setValue(qMin(z0 + 4, zMaxCap));
+    zr->addWidget(zspin); zr->addStretch(1);
+    v->addLayout(zr);
+    QLabel *est = new QLabel(&dlg);
+    v->addWidget(est);
+    auto refresh = [&]{
+        const long long n = countTiles(zspin->value());
+        const int secs = (int)(n / 2);   // ~2 tiles/s, OSM etiquette
+        const QString t = secs >= 90 ? tr("~%1 min").arg((secs + 59) / 60)
+                                     : tr("~%1 sec").arg(qMax(1, secs));
+        est->setText(tr("≈ %1 tiles  (%2 at 2 tiles/sec)").arg(n).arg(t));
+        est->setStyleSheet(n > 20000 ? "color:#e0a33a; font-weight:bold;" : "");
+    };
+    connect(zspin, &QSpinBox::valueChanged, &dlg, [&](int){ refresh(); });
+    refresh();
+    QDialogButtonBox *bb = new QDialogButtonBox(&dlg);
+    bb->addButton(tr("Download"), QDialogButtonBox::AcceptRole);
+    bb->addButton(QDialogButtonBox::Cancel);
+    v->addWidget(bb);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const int zmax = zspin->value();
+    m_prefetchQueue.clear();
+    for (int z = z0; z <= zmax; ++z) {
+        const int n = 1 << z;
+        const int x0 = qBound(0, (int)std::floor(MapTiles::lonToTileX(lonW, z)), n - 1);
+        const int x1 = qBound(0, (int)std::floor(MapTiles::lonToTileX(lonE, z)), n - 1);
+        const int y0 = qBound(0, (int)std::floor(MapTiles::latToTileY(latN, z)), n - 1);
+        const int y1 = qBound(0, (int)std::floor(MapTiles::latToTileY(latS, z)), n - 1);
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x)
+                if (!m_tiles.hasTile(m_mapFile, z, x, y))     // skip what's already cached
+                    m_prefetchQueue.append(QVector<int>{z, x, y});
+    }
+    m_prefetchTotal = m_prefetchQueue.size();
+    if (m_prefetchTotal == 0) {
+        QMessageBox::information(this, tr("Download area"),
+            tr("This area is already fully cached down to that zoom.")); return;
+    }
+    if (!m_prefetchTimer) {
+        m_prefetchTimer = new QTimer(this);
+        connect(m_prefetchTimer, &QTimer::timeout, this, &NetMapWindow::feedPrefetch);
+    }
+    m_prefetchTimer->start(350);
+    feedPrefetch();   // prime it; the fetcher's own progress bar shows the rest
+}
+
+void NetMapWindow::feedPrefetch()
+{
+    if (!m_fetch) { if (m_prefetchTimer) m_prefetchTimer->stop(); return; }
+    // Top the fetcher up without overrunning its bounded queue (kMaxQueue=600).
+    while (!m_prefetchQueue.isEmpty() && m_fetch->pending() < 400) {
+        const QVector<int> t = m_prefetchQueue.takeFirst();
+        m_fetch->request(t[0], t[1], t[2]);
+    }
+    if (m_prefetchQueue.isEmpty() && m_fetch->pending() == 0) {
+        if (m_prefetchTimer) m_prefetchTimer->stop();
+        if (m_fetchNote) {   // reuse the fetcher's toast for a done message
+            m_fetchNote->setStyleSheet("background:rgba(20,20,20,160); color:#dddddd;"
+                                       "border-radius:4px; padding:2px 6px;");
+            m_fetchNote->setText(tr("Offline area cached: %1 tiles.").arg(m_prefetchTotal));
+            m_fetchNote->adjustSize(); m_fetchNote->move(8, 8);
+            m_fetchNote->show(); m_fetchNote->raise();
+            if (m_fetchNoteHide) m_fetchNoteHide->start(5000);
+        }
+    }
+}
+
 void NetMapWindow::scheduleViewportTiles()
 {
     if (!m_mapMode) return;
@@ -2929,7 +3057,7 @@ void NetMapWindow::placeMapLabels(const QMap<QString, QPointF> &pos)
 
         QGraphicsRectItem *pill = new QGraphicsRectItem(best);
         pill->setBrush(QBrush(QColor(255, 255, 255, 215)));
-        pill->setPen(QPen(QColor("#27a85a"), 0.8));
+        pill->setPen(QPen(QColor(Mesh25Theme::accent()), 0.8));
         pill->setZValue(1);
         m_scene->addItem(pill);
 

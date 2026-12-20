@@ -24,7 +24,7 @@ AudioLevels::AudioLevels(QObject *parent) : QObject(parent)
 
 void AudioLevels::start(const QString &path)
 {
-    m_path = path.isEmpty() ? QDir::homePath() + "/.local/share/emcomm-tools/logs/direwolf.log" : path;
+    m_path = path.isEmpty() ? QDir::homePath() + "/.local/share/liaisonos/logs/direwolf.log" : path;
     m_pos = -1;
     m_partial.clear();
     poll();

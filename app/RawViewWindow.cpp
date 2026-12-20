@@ -5,6 +5,7 @@
 //          decoded header line + hex/ASCII dump. Network ▸ Raw packets…
 //
 #include "RawViewWindow.h"
+#include "Theme.h"
 #include "Ax25.h"
 
 #include <QVBoxLayout>
@@ -76,7 +77,7 @@ void RawViewWindow::addFrame(bool tx, const QByteArray &ax25, bool decodedOk)
     const bool atBottom = sb->value() >= sb->maximum() - 4;
 
     const QString ts  = QDateTime::currentDateTime().toString("HH:mm:ss.zzz");
-    const QString col = tx ? "#FFA500" : decodedOk ? "" : "#ff6b6b";
+    const QString col = tx ? Mesh25Theme::accent() : decodedOk ? "" : "#ff6b6b";
     QString line = QString("%1 %2 %3 B  %4").arg(ts, tx ? "TX" : "RX")
                        .arg(ax25.size(), 3).arg(head);
     if (col.isEmpty())

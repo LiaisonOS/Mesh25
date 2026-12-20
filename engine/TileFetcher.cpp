@@ -93,6 +93,11 @@ QString TileFetcher::urlFor(int z, int x, int y) const
     return u;
 }
 
+int TileFetcher::pending() const
+{
+    return m_queue.size() + m_inflight.size();
+}
+
 void TileFetcher::request(int z, int x, int y, bool force)
 {
     if (!m_ok) { if (!m_saidNotOk) { m_saidNotOk = true;

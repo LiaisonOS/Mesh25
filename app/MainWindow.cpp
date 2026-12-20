@@ -7,6 +7,7 @@
 //
 
 #include "MainWindow.h"
+#include "Theme.h"
 #include "ChatOrder.h"
 #include "WindowMemory.h"
 #include "MailWindow.h"
@@ -145,7 +146,7 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     m_kissLbl->setWordWrap(true);
     QPushButton *kissBtn = new QPushButton("🔌 Reconnect", m_kissBar);
     kissBtn->setToolTip("Close the KISS link and open it again (no need to restart Mesh25)");
-    kissBtn->setStyleSheet("QPushButton { background:#FFA500; color:#1a1a1a; font-weight:bold; padding:4px 14px; }");
+    kissBtn->setStyleSheet("QPushButton { background:" + Mesh25Theme::accent() + "; color:#1a1a1a; font-weight:bold; padding:4px 14px; }");
     QPushButton *kissClose = new QPushButton("✕", m_kissBar);
     kissClose->setToolTip("Hide this (a quiet frequency can be normal)");
     kissClose->setFixedWidth(34);
@@ -666,7 +667,7 @@ void MainWindow::updateGpsLabel()
         m_gpsLabel->setText(QString("📍 %1  ·  GPS live  (%2, %3)")
                                 .arg(grid)
                                 .arg(m_gpsLat, 0, 'f', 4).arg(m_gpsLon, 0, 'f', 4));
-        m_gpsLabel->setStyleSheet("color: #4ade80; font-size: 11px;");   // green = live
+        m_gpsLabel->setStyleSheet("color: " + Mesh25Theme::accent() + "; font-size: 11px;");   // green = live
     } else if (!grid.isEmpty()) {
         m_gpsLabel->setText(QString("📍 %1  ·  manual grid (no GPS fix)").arg(grid));
         m_gpsLabel->setStyleSheet("color: #888; font-size: 11px;");
@@ -1070,7 +1071,7 @@ void MainWindow::openRemoteAccess()
     auto refresh = [this, status, clients]() {
         const int n = m_remote->clientCount();
         if (m_remote->isListening())
-            status->setText(QString("<span style='color:#4ade80'>Listening on port %1 — "
+            status->setText(QString("<span style='color:" + Mesh25Theme::accent() + "'>Listening on port %1 — "
                                     "%2 head%3 connected</span>")
                                 .arg(m_remote->port()).arg(n).arg(n == 1 ? "" : "s"));
         else
@@ -1241,14 +1242,14 @@ void MainWindow::openAtakDialog()
                                + (t.isEmpty() ? e1 : e2).toHtmlEscaped() + "</span>");
             return false;
         }
-        expStatus->setText("<span style='color:#4ade80'>Exported:</span><br>"
+        expStatus->setText("<span style='color:" + Mesh25Theme::accent() + "'>Exported:</span><br>"
                            + t.toHtmlEscaped() + "<br>" + c.toHtmlEscaped());
         return true;
     };
     auto refresh = [this, listenLbl, port, setup]() {
         const int n = m_cot->clientCount();
         if (m_cot->isListening())
-            listenLbl->setText(QString("<span style='color:#4ade80'>TAK server listening on "
+            listenLbl->setText(QString("<span style='color:" + Mesh25Theme::accent() + "'>TAK server listening on "
                                        "port %1 — %2 device%3 connected</span>")
                                    .arg(m_cot->port()).arg(n).arg(n == 1 ? "" : "s"));
         else
@@ -1284,9 +1285,9 @@ void MainWindow::refreshClusterLabels()
     if (m_clusterStatusLbl) {
         const QString s = m_remote->peerStatus();
         m_clusterStatusLbl->setText(
-            s == "linked" ? "<span style='color:#4ade80'>Cluster link UP — one station, two bands</span>"
+            s == "linked" ? "<span style='color:" + Mesh25Theme::accent() + "'>Cluster link UP — one station, two bands</span>"
             : s == "off"  ? "<span style='color:#cc4444'>No cluster link</span>"
-                          : QString("<span style='color:#FFA500'>%1</span>").arg(s.toHtmlEscaped()));
+                          : QString("<span style='color:" + Mesh25Theme::accent() + "'>%1</span>").arg(s.toHtmlEscaped()));
     }
     if (m_clusterCountLbl)
         m_clusterCountLbl->setText(QString("Frames bridged onto this band: %1").arg(m_clusterBridged));
@@ -1399,7 +1400,7 @@ void MainWindow::showDocWindow(const QString &title, const QString &html)
 
 void MainWindow::openHelp()
 {
-    const QString accent = "#27a85a";
+    const QString accent = Mesh25Theme::accent();
     const QString html = QString(
         "<div style='font-size:13px; line-height:1.45;'>"
         "<h2 style='color:%1;'>Mesh25 — Quick guide</h2>"
@@ -1637,7 +1638,7 @@ void MainWindow::openHelp()
 
 void MainWindow::openAbout()
 {
-    const QString accent  = "#27a85a";
+    const QString accent  = Mesh25Theme::accent();
     const QString version = qApp->applicationVersion();
     const QString html = QString(
         "<div style='font-size:13px; line-height:1.5;'>"
@@ -1754,7 +1755,7 @@ void MainWindow::fillRoutes(const QVariantMap &d)
             !ok ? QString("—") : via.isEmpty() ? QString("direct") : via.join(" → "),
             ok ? QString::number(r.value("hops").toInt()) : QString(),
             !ok ? QString("no way known") : r.value("confirmed").toBool() ? QString("confirmed") : QString("assumed") });
-        if (ok && !r.value("confirmed").toBool()) it->setForeground(3, QBrush(QColor("#FFA500")));
+        if (ok && !r.value("confirmed").toBool()) it->setForeground(3, QBrush(QColor(Mesh25Theme::accent())));
         if (!ok) it->setForeground(3, QBrush(QColor("#9e9e9e")));
     }
     m_linksTree->clear();
@@ -1770,7 +1771,7 @@ void MainWindow::fillRoutes(const QVariantMap &d)
             l.value("twoWay").toBool() ? QString("yes") : QString("one way so far"),
             l.value("down").toBool() ? QString("down — %1 DMs lost").arg(fails)
                                      : fails ? QString("%1 DM lost").arg(fails) : QString("ok") });
-        if (fails) it->setForeground(5, QBrush(QColor(l.value("down").toBool() ? "#ff6b6b" : "#FFA500")));
+        if (fails) it->setForeground(5, QBrush(QColor(l.value("down").toBool() ? "#ff6b6b" : Mesh25Theme::accent())));
     }
     for (int c = 0; c < m_routesTree->columnCount(); ++c) m_routesTree->resizeColumnToContents(c);
     for (int c = 0; c < m_linksTree->columnCount(); ++c) m_linksTree->resizeColumnToContents(c);
@@ -1983,8 +1984,8 @@ void MainWindow::fillAudioLevels()
             l.ts == 0 ? QString("earlier") : ago < 60 ? QString("%1 s").arg(ago) : QString("%1 min").arg(ago / 60),
             AudioLevels::verdictText(v) });
         it->setData(0, Qt::UserRole, c);
-        const QString col = v == AudioLevels::Verdict::Low ? "#FFA500" : v == AudioLevels::Verdict::High ? "#ff6b6b"
-                          : v == AudioLevels::Verdict::Ok ? "#7ee787" : "#9e9e9e";
+        const QString col = v == AudioLevels::Verdict::Low ? Mesh25Theme::accent() : v == AudioLevels::Verdict::High ? "#ff6b6b"
+                          : v == AudioLevels::Verdict::Ok ? Mesh25Theme::accent() : "#9e9e9e";
         it->setForeground(6, QBrush(QColor(col)));
         it->setForeground(1, QBrush(QColor(col)));
         if (c == keep) m_audioTree->setCurrentItem(it);
@@ -2022,7 +2023,7 @@ void MainWindow::showKissBar(bool down, const QString &detail)
     if (!m_kissBar) return;
     static const QString red = "QFrame { background:#5c1a1a; border:1px solid #cc4444; border-radius:4px; }"
                                "QLabel { color:#ffd6d6; border:none; }";
-    static const QString green = "QFrame { background:#173d22; border:1px solid #4ade80; border-radius:4px; }"
+    static const QString green = "QFrame { background:#173d22; border:1px solid " + Mesh25Theme::accent() + "; border-radius:4px; }"
                                  "QLabel { color:#d6ffe0; border:none; }";
     if (!m_kissHide) {
         m_kissHide = new QTimer(this);
@@ -2037,7 +2038,7 @@ void MainWindow::showKissBar(bool down, const QString &detail)
         ? QString("<br><b>The link dropped %1 times in the last 5 min</b> — check the TNC, its cable "
                   "or Direwolf.").arg(m_kissDrops.size())
         : QString();
-    static const QString amber = "QFrame { background:#4a3505; border:1px solid #FFA500; border-radius:4px; }"
+    static const QString amber = "QFrame { background:#4a3505; border:1px solid " + Mesh25Theme::accent() + "; border-radius:4px; }"
                                  "QLabel { color:#ffe8c0; border:none; }";
     if (!down) {
         if (!m_kissBar->isVisible()) return;           // it was never down: nothing to say
@@ -2067,7 +2068,7 @@ void MainWindow::kissRadioHeard()
 {
     if (!m_kissWaitRadio || !m_kissBar || !m_kissBar->isVisible()) return;
     m_kissWaitRadio = false;
-    m_kissBar->setStyleSheet("QFrame { background:#173d22; border:1px solid #4ade80; border-radius:4px; }"
+    m_kissBar->setStyleSheet("QFrame { background:#173d22; border:1px solid " + Mesh25Theme::accent() + "; border-radius:4px; }"
                              "QLabel { color:#d6ffe0; border:none; }");
     m_kissLbl->setText(QString("<b>✓ Radio heard</b> on the KISS TNC (%1) — back on the air.")
                            .arg(m_kissDevice.toHtmlEscaped()));
@@ -2172,14 +2173,14 @@ MainWindow::Theme MainWindow::currentTheme() const
     Theme t;
     if (m_themeName == "Light") {
         t.winBg="#f2f2f2"; t.panelBg="#ffffff"; t.text="#141414"; t.meta="#777";
-        t.sys="#999"; t.nameMine="#157a3a"; t.nameOther="#1e5fb0"; t.border="#cccccc";
+        t.sys="#999"; t.nameMine=Mesh25Theme::accent(); t.nameOther="#1e5fb0"; t.border="#cccccc";
         t.inputBg="#ffffff"; t.tabBg="#e4e4e4"; t.tabText="#333"; t.tabSelBg="#ffffff";
-        t.btnBg="#1f8f4a"; t.btnHover="#27a85a";
+        t.btnBg=Mesh25Theme::mid(); t.btnHover=Mesh25Theme::accent();
     } else { // Dark
         t.winBg="#111"; t.panelBg="#0b0b0b"; t.text="#eee"; t.meta="#888";
-        t.sys="#777"; t.nameMine="#4ade80"; t.nameOther="#6cb6ff"; t.border="#222";
+        t.sys="#777"; t.nameMine=Mesh25Theme::accent(); t.nameOther="#6cb6ff"; t.border="#222";
         t.inputBg="#1a1a1a"; t.tabBg="#1a1a1a"; t.tabText="#bbb"; t.tabSelBg="#0b0b0b";
-        t.btnBg="#1f6f3f"; t.btnHover="#268a4e";
+        t.btnBg=Mesh25Theme::mid(); t.btnHover=Mesh25Theme::accent();
     }
     if (m_customText.isValid()) t.text    = m_customText.name();
     if (m_customBg.isValid())  { t.panelBg = m_customBg.name(); t.winBg = m_customBg.name(); }
@@ -2233,20 +2234,20 @@ QString MainWindow::companionStyle() const
         "QLabel { background: transparent; }"
         "QTextEdit, QPlainTextEdit { background: %2; border: 1px solid %5; color: %3; font-size: %8px; }"
         "QListWidget { background: %2; border: 1px solid %5; color: %3; font-size: %7px; }"
-        "QListWidget::item:selected { background: #1f8f4a; color: #fff; }"
+        "QListWidget::item:selected { background: " + Mesh25Theme::mid() + "; color: #fff; }"
         "QTableWidget { background: %2; border: 1px solid %5; color: %3; gridline-color: %5; }"
-        "QTableWidget::item:selected { background: #1f8f4a; color: #fff; }"
+        "QTableWidget::item:selected { background: " + Mesh25Theme::mid() + "; color: #fff; }"
         "QHeaderView::section { background: %6; color: %3; border: 1px solid %5; padding: 4px; }"
         // Inputs get a FIXED #888 border (never the theme border token): the Dark
         // border is #222 on #1a1a1a — invisible. Same trap as the checkbox below.
         "QLineEdit, QComboBox, QSpinBox { background: %4; border: 1px solid #888; padding: 6px; color: %3; font-size: %8px; }"
-        "QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #FFA500; }"
+        "QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid " + Mesh25Theme::accent() + "; }"
         "QCheckBox { background: transparent; spacing: 8px; }"
         "QCheckBox::indicator { width: 18px; height: 18px; border: 2px solid #888; border-radius: 3px; background: %4; }"
-        "QCheckBox::indicator:checked { background: #1f8f4a; border: 2px solid #4ade80; }"
-        "QComboBox QAbstractItemView { background: %2; color: %3; selection-background-color: #1f8f4a; }"
-        "QPushButton { background: #1f8f4a; border: none; padding: 6px 12px; color: #fff; font-weight: bold; font-size: %7px; }"
-        "QPushButton:hover, QPushButton:checked { background: #27a85a; }"
+        "QCheckBox::indicator:checked { background: " + Mesh25Theme::mid() + "; border: 2px solid " + Mesh25Theme::accent() + "; }"
+        "QComboBox QAbstractItemView { background: %2; color: %3; selection-background-color: " + Mesh25Theme::mid() + "; }"
+        "QPushButton { background: " + Mesh25Theme::mid() + "; border: none; padding: 6px 12px; color: #fff; font-weight: bold; font-size: %7px; }"
+        "QPushButton:hover, QPushButton:checked { background: " + Mesh25Theme::accent() + "; }"
         "QPushButton:disabled { background: #555; color: #999; }")
         .arg(t.winBg, t.panelBg, t.text, t.inputBg, t.border, t.tabBg)
         .arg(uiSize()).arg(m_fontSize);
@@ -2285,7 +2286,7 @@ QString MainWindow::msgHtml(const Msg &m, const Theme &t) const
     const QString nameColor = m.mine ? t.nameMine : t.nameOther;
     const bool late = (m.state == MsgLate);
     const QString lateTag = late
-        ? QString("<span style='color:#FFA500; font-size:%1px;'> &nbsp;late</span>").arg(metaSize())
+        ? QString("<span style='color:" + Mesh25Theme::accent() + "; font-size:%1px;'> &nbsp;late</span>").arg(metaSize())
         : QString();
     return QString(
         "<div style='margin:5px 0;'>"
@@ -2550,7 +2551,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
         m_signedOff = true;
         event->ignore();
         if (m_input) m_input->setEnabled(false);
-        setStatus("73 — signing off (QRT)…", "#FFA500");
+        setStatus("73 — signing off (QRT)…", Mesh25Theme::accent());
         sendCmd(QJsonObject{ {"type", "qrt"} });
         QTimer::singleShot(6000, this, [this]{ close(); });   // never hang on a dead link
         return;
@@ -2576,7 +2577,6 @@ void MainWindow::initBackend()
     QString call;
     {
         QFile f(QDir::homePath() + "/.config/liaisonos/user.json");
-        if (!f.exists()) f.setFileName(QDir::homePath() + "/.config/emcomm-tools/user.json");
         if (f.open(QIODevice::ReadOnly)) {
             const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
             call = o.value("callsign").toString().trimmed();
@@ -3064,7 +3064,7 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const bool signing = o.value("signing").toBool(false);
         setWindowTitle(QString("Mesh25 — %1").arg(m_me));
         setStatus(QString("Ready as %1%2")
-                      .arg(m_me, signing ? "  (signing on)" : "  (unsigned)"), "#4ade80");
+                      .arg(m_me, signing ? "  (signing on)" : "  (unsigned)"), Mesh25Theme::accent());
         if (m_remote) m_remote->setIdentity(m_me, myGrid());
         if (m_cot) {
             m_cot->setLocalCall(m_me, !m_me.isEmpty() && !m_me.startsWith("N0CALL"));
@@ -3207,12 +3207,12 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
     }
     else if (type == "park-ack") {         // host confirmed it is holding it
         setStatus(QString("📦 %1 is holding your mail (awaiting pickup)")
-                      .arg(o.value("host").toString()), "#4ade80");
+                      .arg(o.value("host").toString()), Mesh25Theme::accent());
     }
     else if (type == "park-delivered") {   // recipient picked it up from the host
         mailbox()->markAcked(o.value("id").toString());
         setStatus(QString("✓ %1 picked up your parked mail")
-                      .arg(o.value("to").toString()), "#4ade80");
+                      .arg(o.value("to").toString()), Mesh25Theme::accent());
     }
     else if (type == "park-waiting") {     // a host is holding mail for US
         const QString host = o.value("host").toString();
@@ -3229,7 +3229,7 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
             m_parkHostAction->blockSignals(false);
         }
         setStatus(en ? QString("🏦 Mailbox station ON — holding %1 message(s)").arg(o.value("holding").toInt())
-                     : "Mailbox station off", en ? "#4ade80" : "#888");
+                     : "Mailbox station off", en ? Mesh25Theme::accent() : "#888");
     }
     else if (type == "park-stored") {      // we (host) accepted / self-parked mail
         setStatus(QString("🏦 Holding mail from %1 for %2")
@@ -3252,29 +3252,29 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
     }
     else if (type == "key-generated") {
         setStatus(QString("🆕 Created your signing key %1 (%2)")
-                      .arg(o.value("call").toString(), o.value("fingerprint").toString()), "#4ade80");
+                      .arg(o.value("call").toString(), o.value("fingerprint").toString()), Mesh25Theme::accent());
     }
     else if (type == "identity-exported") {
         if (o.value("ok").toBool())
             setStatus(QString("⬆ Identity exported to %1 — import it on your other station")
-                          .arg(o.value("path").toString()), "#4ade80");
+                          .arg(o.value("path").toString()), Mesh25Theme::accent());
         else
             setStatus("⚠ Identity export failed (check the path/permissions)", "#cc4444");
     }
     else if (type == "identity-imported") {
         if (o.value("ok").toBool())
             setStatus(QString("⬇ Identity imported (fingerprint %1) — this station now signs with it")
-                          .arg(o.value("fingerprint").toString()), "#4ade80");
+                          .arg(o.value("fingerprint").toString()), Mesh25Theme::accent());
         else
             setStatus("⚠ Identity import failed (not a valid keystore file?)", "#cc4444");
     }
     else if (type == "key-learned") {
         setStatus(QString("🔑 Learned %1's key (%2) — its messages now verify")
-                      .arg(o.value("from").toString(), o.value("fingerprint").toString()), "#4ade80");
+                      .arg(o.value("from").toString(), o.value("fingerprint").toString()), Mesh25Theme::accent());
         if (m_keysWin && m_keysWin->isVisible()) { QJsonObject q; q.insert("type","keys-list"); engineCommand(q); }
     }
     else if (type == "key-verified") {
-        setStatus(QString("🔐 %1's key marked VERIFIED").arg(o.value("call").toString()), "#4ade80");
+        setStatus(QString("🔐 %1's key marked VERIFIED").arg(o.value("call").toString()), Mesh25Theme::accent());
         if (m_keysWin && m_keysWin->isVisible()) { QJsonObject q; q.insert("type","keys-list"); engineCommand(q); }
     }
     else if (type == "key-requested") {
@@ -3396,7 +3396,7 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
                           QString("%1 · via %2").arg(QDateTime::currentDateTime().toString("HH:mm:ss"), via),
                           /*mine=*/true);
         }
-        setStatus(QString("Relayed to %1 via %2").arg(target, via), "#4ade80");
+        setStatus(QString("Relayed to %1 via %2").arg(target, via), Mesh25Theme::accent());
     }
     else if (type == "relayed-out") {
         setStatus(QString("↪ Relayed %1 → %2 (you helped the net)")
@@ -3449,8 +3449,8 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         };
         traceLine(QString("%1 answered in %2 s\n   there: %3  (%4)\n   back:  %5  (%6)")
                       .arg(t).arg(o.value("ms").toDouble() / 1000.0, 0, 'f', 1)
-                      .arg(there.join(" → "), hops(fwd), home.join(" → "), hops(back)), "#7ee787");
-        setStatus(QString("Traceroute: %1 — there %2, back %3").arg(t, hops(fwd), hops(back)), "#7ee787");
+                      .arg(there.join(" → "), hops(fwd), home.join(" → "), hops(back)), Mesh25Theme::accent());
+        setStatus(QString("Traceroute: %1 — there %2, back %3").arg(t, hops(fwd), hops(back)), Mesh25Theme::accent());
     }
     else if (type == "trace-timeout") {
         traceLine(QString("%1: no answer (not on the air, or out of reach).").arg(o.value("target").toString()), "#ff6b6b");
@@ -3493,9 +3493,9 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString dest = m_meshPending.take(id);
         if (!dest.isEmpty()) {
             appendSystem(dest, QString("✓ Delivered to %1 (mesh, acked)").arg(dest));
-            setStatus(QString("✓ Mesh delivered to %1").arg(dest), "#4ade80");
+            setStatus(QString("✓ Mesh delivered to %1").arg(dest), Mesh25Theme::accent());
         } else {
-            setStatus(QString("✓ Mesh ack from %1").arg(from), "#4ade80");
+            setStatus(QString("✓ Mesh ack from %1").arg(from), Mesh25Theme::accent());
         }
     }
     else if (type == "mesh-relayed") {
@@ -3517,7 +3517,7 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         const QString state = o.value("state").toString();
         if (state == "open") {
             showKissBar(false);
-            setStatus("TNC open — on air", "#4ade80");
+            setStatus("TNC open — on air", Mesh25Theme::accent());
             m_send->setEnabled(true);
             m_input->setEnabled(true);
             m_input->setFocus();
@@ -3795,10 +3795,10 @@ void MainWindow::updatePaceHint()
         setStatus(QString("⏳ Frequency %1 — %2 line%3 waiting, sent when it clears (Esc takes the last back)")
                       .arg(m_paceState == "congested" ? "congested"
                            : m_paceState == "busy" ? "busy" : "in use")
-                      .arg(m_waiting).arg(m_waiting > 1 ? "s" : ""), "#FFA500");
+                      .arg(m_waiting).arg(m_waiting > 1 ? "s" : ""), Mesh25Theme::accent());
         m_paceHinted = true;
     } else if (m_paceState != "normal") {
-        setStatus(QString("Frequency %1 — your next line may wait a moment").arg(m_paceState), "#FFA500");
+        setStatus(QString("Frequency %1 — your next line may wait a moment").arg(m_paceState), Mesh25Theme::accent());
         m_paceHinted = true;
     } else if (m_paceHinted) {
         setStatus("Frequency clear", "#5ab887");
@@ -4266,7 +4266,7 @@ void MainWindow::toggleBeacon(bool on)
             ? QString("Beaconing: every %1 m on the move (min %2 s), every %3 min parked")
                   .arg(m_beaconMoveM).arg(m_beaconMinS).arg(m_beaconInterval)
             : QString("Beaconing every %1 min: \"%2\"").arg(m_beaconInterval).arg(m_beaconText),
-            "#4ade80");
+            Mesh25Theme::accent());
     } else {
         if (m_smartBeacon) m_smartBeacon->stop();
         if (m_engine) {
@@ -4367,7 +4367,7 @@ void MainWindow::openBeaconDialog()
             ? QString("Beaconing: every %1 m on the move (min %2 s), every %3 min parked")
                   .arg(m_beaconMoveM).arg(m_beaconMinS).arg(m_beaconInterval)
             : QString("Beaconing every %1 min: \"%2\"").arg(m_beaconInterval).arg(m_beaconText),
-            "#4ade80");
+            Mesh25Theme::accent());
     }
 }
 
@@ -4387,7 +4387,7 @@ void MainWindow::beaconNow()
         cmd.insert("pos", myPreciseLatLon(pla, plo) ? Geo::posString(pla, plo) : QString());
     }
     engineCommand(cmd);
-    setStatus(QString("Beacon sent: \"%1\"").arg(m_beaconText), "#4ade80");
+    setStatus(QString("Beacon sent: \"%1\"").arg(m_beaconText), Mesh25Theme::accent());
     // Smart beaconing measures movement FROM the last beacon, whoever sent it
     // (button, remote head, or the smart clock itself).
     m_lastBeaconMs = QDateTime::currentMSecsSinceEpoch();
@@ -4419,7 +4419,7 @@ void MainWindow::toggleParkHost(bool on)
         engineCommand(cmd);
     }
     setStatus(on ? "🏦 Now acting as a mailbox station for other stations"
-                 : "Mailbox station mode off", on ? "#4ade80" : "#888");
+                 : "Mailbox station mode off", on ? Mesh25Theme::accent() : "#888");
 }
 
 void MainWindow::openParkBox()
@@ -4559,7 +4559,7 @@ void MainWindow::populateKeys(const QJsonObject &o)
         m_keysTable->setItem(r, 1, new QTableWidgetItem(k.value("fingerprint").toString()));
         QTableWidgetItem *t = new QTableWidgetItem(me ? "🔑 my key"
                                                       : ver ? "🔐 verified" : "✓ seen (unverified)");
-        t->setForeground(QColor(me ? "#6cb6ff" : ver ? "#4ade80" : "#e0a33a"));
+        t->setForeground(QColor(me ? "#6cb6ff" : ver ? Mesh25Theme::accent() : "#e0a33a"));
         m_keysTable->setItem(r, 2, t);
         ++r;
     }

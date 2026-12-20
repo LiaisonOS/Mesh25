@@ -216,6 +216,16 @@ private:
     QTimer         *m_fetchNoteHide = nullptr;
     class QProgressBar *m_fetchBar = nullptr;  // batch % under the status strip
 
+    // Offline AREA PRE-FETCH: download every tile covering the current view
+    // across a zoom range, so the region works offline before SHTF. The tiles
+    // are fed into m_fetch a few at a time (its queue is bounded + OSM-polite),
+    // refilled on a timer as it drains.
+    void downloadArea();                 // open the dialog, enumerate, start
+    void feedPrefetch();                 // top up m_fetch from the pending list
+    QList<QVector<int>> m_prefetchQueue; // {z,x,y} tiles still to request
+    int     m_prefetchTotal = 0;         // how many were queued for this run
+    class QTimer *m_prefetchTimer = nullptr;
+
     // --- Map furniture (field request 2026-12-10: YAAC/LiaisonSAR parity) ---
     bool            m_mapGray = false;    // grayscale tiles, overlays pop (persisted)
     int             m_gridMode = 0;       // grid: 0 off, 1 lat/lon, 2 UTM km (persisted)

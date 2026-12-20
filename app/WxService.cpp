@@ -8,6 +8,7 @@
 //
 
 #include "WxService.h"
+#include "Theme.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -659,7 +660,7 @@ WxDialog::WxDialog(WxService *svc, QWidget *parent)
     setStyleSheet("QLineEdit, QSpinBox, QComboBox, QTableWidget {"
                   "  border: 1px solid #888888; border-radius: 3px; padding: 2px 4px; }"
                   "QLineEdit:focus, QSpinBox:focus, QComboBox:focus {"
-                  "  border: 1px solid #FFA500; }");
+                  "  border: 1px solid " + Mesh25Theme::accent() + "; }");
 
     auto *lay = new QVBoxLayout(this);
 

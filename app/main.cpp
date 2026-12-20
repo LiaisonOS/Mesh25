@@ -31,7 +31,7 @@ static void onStopSignal(int)
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
-    app.setOrganizationName("LiaisonOS");
+    app.setOrganizationName("liaisonos");
     app.setApplicationName("Mesh25");
     app.setApplicationVersion("1.2");
 
@@ -41,20 +41,28 @@ int main(int argc, char *argv[])
     const QString inst = qEnvironmentVariable("MESH25_INSTANCE");
     if (!inst.isEmpty()) app.setApplicationName("Mesh25-" + inst);
 
-    // One-time migration: with no organization name set, the settings (station
-    // SSID, window positions, map options) used to land in
-    // "Unknown Organization/Mesh25.conf". Copy them once so no station loses
-    // its SSID; the old file is left in place and simply never read again.
+    // One-time migration of saved settings (station SSID, window positions,
+    // map options) into the lowercase "liaisonos" config folder — matching
+    // /opt/liaisonos, ~/.config/liaisonos and user.json. Earlier builds wrote
+    // to "LiaisonOS/<app>.conf" (capital) and, before that, to
+    // "Unknown Organization/Mesh25.conf". Copy once so no station loses its
+    // SSID; the old files are left in place and simply never read again.
     {
         QSettings neu;
         if (neu.allKeys().isEmpty()) {
-            const QString oldPath =
-                QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
-                + "/Unknown Organization/Mesh25.conf";
-            if (QFile::exists(oldPath)) {
-                QSettings old(oldPath, QSettings::IniFormat);
-                for (const QString &k : old.allKeys()) neu.setValue(k, old.value(k));
-                neu.sync();
+            const QString base =
+                QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+            const QStringList oldPaths = {
+                base + "/LiaisonOS/" + app.applicationName() + ".conf",
+                base + "/Unknown Organization/Mesh25.conf",
+            };
+            for (const QString &oldPath : oldPaths) {
+                if (QFile::exists(oldPath)) {
+                    QSettings old(oldPath, QSettings::IniFormat);
+                    for (const QString &k : old.allKeys()) neu.setValue(k, old.value(k));
+                    neu.sync();
+                    break;
+                }
             }
         }
     }

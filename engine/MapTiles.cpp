@@ -362,3 +362,17 @@ QImage MapTiles::tile(const QString &file, int z, int x, int y) const
     img.loadFromData(q.value(0).toByteArray());
     return img;
 }
+
+bool MapTiles::hasTile(const QString &file, int z, int x, int y) const
+{
+    // Cheap existence check (no blob decode) — used by the area pre-fetch to
+    // skip tiles the shared cache already holds.
+    const QString conn = openConn(file);
+    if (conn.isEmpty()) return false;
+    QSqlQuery q(QSqlDatabase::database(conn));
+    q.prepare("SELECT 1 FROM tiles WHERE z=? AND x=? AND y=? LIMIT 1");
+    q.addBindValue(z);
+    q.addBindValue(x);
+    q.addBindValue(y);
+    return q.exec() && q.next();
+}

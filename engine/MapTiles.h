@@ -57,6 +57,8 @@ public:
 
     // One tile as a QImage (slippy XYZ), null when the cache has no such tile.
     QImage tile(const QString &file, int z, int x, int y) const;
+    // Cheap "is this tile already cached" test (no blob decode).
+    bool hasTile(const QString &file, int z, int x, int y) const;
 
     // OPERATOR-ordered repair: delete every stored tile of one provider's
     // cache (the file stays, YAAC's open handles stay valid). This is the

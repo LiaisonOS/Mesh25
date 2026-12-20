@@ -5,6 +5,7 @@
 //          (see TileSourcesDialog.h).
 //
 #include "TileSourcesDialog.h"
+#include "Theme.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -30,7 +31,7 @@ TileSourcesDialog::TileSourcesDialog(MapTiles *tiles, QWidget *parent)
     // both themes, LiaisonOS orange when focused.
     setStyleSheet("QLineEdit, QSpinBox { border: 1px solid #888888; border-radius: 3px;"
                   "                      padding: 2px 4px; min-height: 1.2em; }"
-                  "QLineEdit:focus, QSpinBox:focus { border: 1px solid #FFA500; }"
+                  "QLineEdit:focus, QSpinBox:focus { border: 1px solid " + Mesh25Theme::accent() + "; }"
                   "QLineEdit:disabled, QSpinBox:disabled { border: 1px solid #555555; }");
 
     auto *lay = new QVBoxLayout(this);

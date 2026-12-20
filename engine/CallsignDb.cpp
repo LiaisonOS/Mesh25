@@ -17,11 +17,11 @@ static QString findData(const QString &name)
 {
     const QString home = QDir::homePath();
     const QStringList dirs = {
-        "/opt/emcomm-tools-api/data",
-        home + "/emcomm-tools/downloads",
-        home + "/.local/share/emcomm-tools/data",
-        "/opt/emcomm-tools/data",
-        "/usr/share/emcomm-tools/data",
+        "/opt/liaisonos-api/data",
+        home + "/liaisonos/downloads",
+        home + "/.local/share/liaisonos/data",
+        "/opt/liaisonos/data",
+        "/usr/share/liaisonos/data",
     };
     for (const QString &d : dirs) {
         const QString p = d + "/" + name;

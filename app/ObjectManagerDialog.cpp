@@ -2,6 +2,7 @@
 // Author : Sylvain Deguire (VA2OPS)
 //
 #include "ObjectManagerDialog.h"
+#include "Theme.h"
 
 #include <QBuffer>
 #include <QColorDialog>
@@ -156,7 +157,7 @@ ObjectManagerDialog::ObjectManagerDialog(QWidget *parent) : QDialog(parent)
     // Dark theme frames no inputs — every dialog styles its own.
     setStyleSheet("QLineEdit, QListWidget { border: 1px solid #888; border-radius: 3px;"
                   " padding: 2px; }"
-                  " QLineEdit:focus, QListWidget:focus { border: 1px solid #FFA500; }");
+                  " QLineEdit:focus, QListWidget:focus { border: 1px solid " + Mesh25Theme::accent() + "; }");
 
     auto *lay = new QVBoxLayout(this);
 
