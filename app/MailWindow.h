@@ -14,6 +14,8 @@
 #include <QString>
 #include <QStringList>
 #include <QJsonArray>
+#include <QHash>
+#include <QByteArray>
 
 class QListWidget;
 class QTextEdit;
@@ -27,7 +29,9 @@ class MailWindow : public QDialog
 public:
     explicit MailWindow(const QString &myCall, QWidget *parent = nullptr);
 
-    void setMyCall(const QString &c) { m_myCall = c; }
+    // The mailbox belongs to the CALLSIGN (the operator), not to a net: when
+    // the callsign changes, the mailbox shown changes with it.
+    void setMyCall(const QString &c);
     void addIncoming(const QString &from, const QString &subject, const QString &body,
                      const QString &verification, qint64 ts,
                      const QString &parkedVia = QString());
@@ -103,6 +107,8 @@ private:
         QString via;           // sent: pinned relay callsign (empty = auto-route)
                                // inbox: the host it was parked via (if any)
         QString parkHost;      // sent: parked at this mailbox station (store-and-forward)
+        QString net;           // sent: the copy of Mesh25 (the net) it was sent on -
+                               // only that copy re-sends it by itself
     };
 #ifdef MESH25_DRILL
     struct Script { bool on = false; bool typeTo = false; QString to, subject, body; };
@@ -113,6 +119,20 @@ private:
 #endif
     void load();
     void save();
+    // One mailbox per callsign, shared by every copy of Mesh25 running under
+    // that callsign (two nets, one operator). Two programs may write it: each
+    // save first takes in what the other wrote, and each copy re-reads the
+    // file when the other changes it. A deletion is remembered so the other
+    // copy does not bring the mail back.
+    QString baseCall() const;
+    static QString keyOf(const Mail &m, bool sent);
+    bool readDisk(QVector<Mail> &inbox, QVector<Mail> &sent,
+                  QHash<QString, qint64> &gone, QByteArray *raw = nullptr) const;
+    static bool mergeInto(QVector<Mail> &inbox, QVector<Mail> &sent, QHash<QString, qint64> &gone,
+                          const QVector<Mail> &dInbox, const QVector<Mail> &dSent,
+                          const QHash<QString, qint64> &dGone);
+    void watchDisk();
+    void onDiskChanged();
     void refresh();
     void transmit(Mail &m);    // (re)send a sent-item + bump attempts
     QString newId() const;
@@ -126,6 +146,11 @@ private:
     QVector<Mail> m_inbox, m_sent, m_park;     // m_park = held for others (not persisted)
     Folder        m_folder = FInbox;
     QString       m_myCall;
+    QString       m_net;             // this copy's name (empty = unnamed copy)
+    QHash<QString, qint64> m_gone;   // deleted mails: key -> when (shared with the other copy)
+    QByteArray    m_diskHash;        // what the mailbox file held when we last read / wrote it
+    bool       m_saveLater = false;   // the mailbox lock was busy: a save is waiting to be redone
+    class QFileSystemWatcher *m_watch = nullptr;
     QStringList   m_relayStations;   // roster callsigns offered as pinned relays
 
     QListWidget *m_list     = nullptr;

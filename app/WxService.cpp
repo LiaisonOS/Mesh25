@@ -7,6 +7,7 @@
 //           NWS alerts/active?point=, and the hf_optimize() text shrinker.
 //
 
+#include "Instance.h"
 #include "WxService.h"
 #include "Theme.h"
 
@@ -154,7 +155,7 @@ int WxService::holdoffMs() const
 
 QString WxService::dataDir()
 {
-    const QString d = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString d = mesh25::dataDir();
     QDir().mkpath(d);
     return d;
 }

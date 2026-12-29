@@ -4,6 +4,7 @@
 // Purpose: Raw packet viewer — every AX.25 frame the TNC hears or we send,
 //          decoded header line + hex/ASCII dump. Network ▸ Raw packets…
 //
+#include "Instance.h"
 #include "RawViewWindow.h"
 #include "Theme.h"
 #include "Ax25.h"
@@ -20,7 +21,7 @@
 
 RawViewWindow::RawViewWindow(QWidget *parent) : QWidget(parent)
 {
-    setWindowTitle("Mesh25 — Raw packets");
+    setWindowTitle(QStringLiteral("Mesh25 — Raw packets") + (mesh25::instanceName().isEmpty() ? QString() : QStringLiteral("  [") + mesh25::instanceLabel() + QStringLiteral("]")));
     resize(760, 480);
 
     auto *lay = new QVBoxLayout(this);

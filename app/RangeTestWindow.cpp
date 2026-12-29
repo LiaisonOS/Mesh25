@@ -1,5 +1,6 @@
 // RangeTestWindow - Mesh25 range test.
 // Author: Sylvain Deguire (VA2OPS)
+#include "Instance.h"
 #include "RangeTestWindow.h"
 #include "Geo.h"
 
@@ -33,7 +34,7 @@ RangeTestWindow::RangeTestWindow(const QString &me, std::function<void(const QJs
                                  std::function<QString()> pos, QWidget *parent)
     : QWidget(parent, Qt::Window), m_me(me), m_cmd(std::move(cmd)), m_pos(std::move(pos))
 {
-    setWindowTitle("Range test — LiaisonOS Mesh25");
+    setWindowTitle(QStringLiteral("Range test — LiaisonOS Mesh25") + (mesh25::instanceName().isEmpty() ? QString() : QStringLiteral("  [") + mesh25::instanceLabel() + QStringLiteral("]")));
     resize(640, 420);
     QVBoxLayout *lay = new QVBoxLayout(this);
     lay->addWidget(new QLabel("Send numbered pings with your position; every station logs which ones it "
@@ -60,7 +61,7 @@ RangeTestWindow::RangeTestWindow(const QString &me, std::function<void(const QJs
     m_tree->setHeaderLabels({ "Station / ping", "Heard", "Their position", "Distance", "Signature" });
     m_tree->header()->setStretchLastSection(false);
     lay->addWidget(m_tree, 1);
-    lay->addWidget(new QLabel("Results are saved automatically to ~/.local/share/liaisonos/mesh25/rangetest.csv "
+    lay->addWidget(new QLabel("Results are saved automatically to " + QString(mesh25::dataDir()).replace(QDir::homePath(), "~") + "/rangetest.csv "
                               "— nothing to do.", this));
 
     m_timer = new QTimer(this);
@@ -173,7 +174,7 @@ void RangeTestWindow::onRx(const QVariantMap &d)
 
 void RangeTestWindow::logCsv(const QStringList &fields)
 {
-    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString dir = mesh25::dataDir();
     QDir().mkpath(dir);
     QFile f(dir + "/rangetest.csv");
     const bool fresh = !f.exists();

@@ -6,6 +6,7 @@
 //           Dark/Light palette, font size, custom colours (persisted).
 //
 
+#include "Instance.h"
 #include "MainWindow.h"
 #include "Theme.h"
 #include "ChatOrder.h"
@@ -110,7 +111,8 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
 {
     m_kissDevice = kissDevice;
     m_baud = baud;
-    setWindowTitle("Mesh25");
+    // Two copies on one PC (two nets): each window says which radio it is.
+    setWindowTitle(titleText());
     resize(680, 580);
 
     loadSettings();   // theme/font/colors before building UI
@@ -343,8 +345,23 @@ MainWindow::MainWindow(const QString &kissDevice, int baud, QWidget *parent)
     });
     {
         QSettings s;
-        if (s.value("remote/enabled", false).toBool())
-            m_remote->start(quint16(s.value("remote/port", RemoteHead::kDefaultPort).toUInt()));
+        if (s.value("remote/enabled", false).toBool()) {
+            const quint16 want = quint16(s.value("remote/port", RemoteHead::kDefaultPort).toUInt());
+            // Another Mesh25 on this PC may hold the port: take the next free
+            // one and SAY so - the remote head must be given the real number.
+            if (m_remote->start(want, true) && m_remote->port() != want) {
+                const quint16 got = m_remote->port();
+                // The port this copy took is KEPT in its own settings: each copy
+                // then has its own stable port, whatever order the radios are
+                // started in (the phone was reaching the wrong copy).
+                s.setValue("remote/port", got);
+                QTimer::singleShot(2000, this, [this, want, got]() {
+                    appendSystem("CQ", QString("⚠ Remote access: port %1 is already in use on this computer "
+                                               "(another Mesh25, or another program). This copy now uses "
+                                               "port %2 and keeps it - give that number to the phone.").arg(want).arg(got));
+                });
+            }
+        }
     }
 
     // ATAK/TAK bridge: this station hosts a local TAK server; ATAK/WinTAK
@@ -1046,7 +1063,10 @@ void MainWindow::openRemoteAccess()
     QFormLayout *form = new QFormLayout();
     QSpinBox *port = new QSpinBox(&dlg);
     port->setRange(1024, 65535);
-    port->setValue(int(s.value("remote/port", RemoteHead::kDefaultPort).toUInt()));
+    // the port really in use, when listening (a copy that moved to the next
+    // free port shows THAT number, not the one it could not get)
+    port->setValue(m_remote->isListening() ? int(m_remote->port())
+                                           : int(s.value("remote/port", RemoteHead::kDefaultPort).toUInt()));
     form->addRow("Port:", port);
     QLineEdit *tok = new QLineEdit(m_remote->token(), &dlg);
     tok->setReadOnly(true);
@@ -1081,11 +1101,20 @@ void MainWindow::openRemoteAccess()
     };
     auto apply = [this, on, port, status, refresh]() {
         QSettings st;
+        // Nothing changed (the port box merely lost focus): the server is NOT
+        // stopped and restarted - that dropped every connected phone.
+        if (on->isChecked() == m_remote->isListening()
+                && (!on->isChecked() || quint16(port->value()) == m_remote->port())) {
+            st.setValue("remote/enabled", on->isChecked());
+            refresh();
+            return;
+        }
         st.setValue("remote/enabled", on->isChecked());
         st.setValue("remote/port", port->value());
         m_remote->stop();
         if (on->isChecked() && !m_remote->start(quint16(port->value()))) {
-            status->setText(QString("<span style='color:#cc4444'>Port %1 refused: %2</span>")
+            status->setText(QString("<span style='color:#cc4444'>Port %1 refused: %2. Remote access is OFF - "
+                                    "choose another port.</span>")
                                 .arg(port->value()).arg(m_remote->lastError()));
             return;
         }
@@ -1490,7 +1519,7 @@ void MainWindow::openHelp()
         "<p><b>Traceroute</b> (Ctrl+T, or right-click a station) shows the way to a station and the "
         "way back — they can differ. <b>Range test</b> sends numbered pings with your position "
         "(GPS when there is a fix); every station lists which ones it heard and how far you were, "
-        "and logs them to <i>~/.local/share/liaisonos/mesh25/rangetest.csv</i>. "
+        "and logs them to <i>rangetest.csv</i> in this net's data folder (the Range test window shows it). "
         "<b>Route health</b>: when messages through a hop are not delivered twice, that hop is left "
         "out of the routes until it is seen working again (Learned routes ▸ Health).</p>"
 
@@ -1607,7 +1636,7 @@ void MainWindow::openHelp()
         "<p><b>Traceroute</b> (Ctrl+T, ou clic droit sur une station) montre le chemin vers une "
         "station et le chemin du retour — ils peuvent différer. <b>Range test</b> envoie des pings "
         "numérotés avec votre position (GPS si disponible) ; chaque station liste ceux qu'elle a "
-        "reçus et la distance, et les note dans <i>~/.local/share/liaisonos/mesh25/rangetest.csv</i>. "
+        "reçus et la distance, et les note dans <i>rangetest.csv</i>, dans le dossier de données de ce réseau (affiché dans la fenêtre Range test). "
         "<b>Santé des routes</b> : quand deux messages par un saut ne sont pas livrés, ce saut est "
         "retiré des routes jusqu'à ce qu'il fonctionne de nouveau (Learned routes ▸ Health).</p>"
 
@@ -2432,7 +2461,7 @@ void MainWindow::saveSettings()
 
 QString MainWindow::historyPath() const
 {
-    return QDir::homePath() + "/.local/share/liaisonos/qtchattervox/history.json";
+    return mesh25::chatDir() + "/history.json";
 }
 
 void MainWindow::scheduleHistorySave()
@@ -2795,7 +2824,7 @@ void MainWindow::typeNextChar()
 // exactly like a stock station. Everything goes to the log file instead.
 void MainWindow::drillLog(const QString &text)
 {
-    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString dir = mesh25::dataDir();
     QDir().mkpath(dir);
     QFile f(dir + "/scenario-" + (m_me.isEmpty() ? QStringLiteral("unknown") : m_me) + ".log");
     if (!f.open(QIODevice::Append | QIODevice::Text)) return;
@@ -2834,7 +2863,7 @@ void MainWindow::setStationSsid()
     // takes effect on the next transmission with no restart.
     m_engine->setIdentity(m_baseCall, m_ssid);
     m_me = m_ssid > 0 ? QString("%1-%2").arg(m_baseCall).arg(m_ssid) : m_baseCall;
-    setWindowTitle(QString("Mesh25 — %1").arg(m_me));
+    setWindowTitle(titleText());
     setStatus(QString("This station is now %1").arg(m_me), "#5ab887");
     appendSystem(activeChannelKey(),
                  QString("Station identity changed to %1. Parked mail is stored per "
@@ -3062,7 +3091,7 @@ void MainWindow::handleEvent(const QString &type, const QJsonObject &o)
         m_me = !addr.isEmpty() ? addr
                                : (ssid > 0 ? QString("%1-%2").arg(call).arg(ssid) : call);
         const bool signing = o.value("signing").toBool(false);
-        setWindowTitle(QString("Mesh25 — %1").arg(m_me));
+        setWindowTitle(titleText());
         setStatus(QString("Ready as %1%2")
                       .arg(m_me, signing ? "  (signing on)" : "  (unsigned)"), Mesh25Theme::accent());
         if (m_remote) m_remote->setIdentity(m_me, myGrid());
@@ -4960,7 +4989,7 @@ bool MainWindow::loadStress(const QString &file)
 void MainWindow::startStress()
 {
     m_stressArmed = false;
-    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString dir = mesh25::dataDir();
     QDir().mkpath(dir);
     const QString me = m_me.isEmpty() ? QStringLiteral("unknown") : m_me;
     m_stressFile = new QFile(QString("%1/stress-%2-%3.log").arg(dir, me,
@@ -5071,3 +5100,14 @@ void MainWindow::stressLog(const QString &type, const QJsonObject &o)
     m_stressFile->flush();
 }
 #endif
+
+// The main window's title, built in ONE place: the callsign once it is known,
+// and the radio this copy runs on - so two copies can be told apart. (Two of
+// the three places that set the title used to drop the radio's name.)
+QString MainWindow::titleText() const
+{
+    QString t = QStringLiteral("Mesh25");
+    if (!m_me.isEmpty()) t += QStringLiteral(" — ") + m_me;
+    if (!mesh25::instanceName().isEmpty()) t += QStringLiteral("  [") + mesh25::instanceLabel() + QStringLiteral("]");
+    return t;
+}

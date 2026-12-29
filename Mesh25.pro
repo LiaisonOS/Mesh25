@@ -23,7 +23,7 @@ SOURCES += engine/Crypto.cpp engine/Compression.cpp engine/Packet.cpp \
            engine/Keystore.cpp engine/Ax25.cpp engine/KissFraming.cpp \
            engine/KissTnc.cpp engine/MeshEngine.cpp engine/CallsignDb.cpp \
            engine/MapTiles.cpp engine/TileFetcher.cpp engine/Aprs.cpp
-HEADERS += engine/Hex.h engine/Crypto.h engine/Compression.h engine/Packet.h \
+HEADERS += engine/Instance.h engine/Hex.h engine/Crypto.h engine/Compression.h engine/Packet.h \
            engine/Keystore.h engine/Ax25.h engine/KissFraming.h \
            engine/KissTnc.h engine/MeshEngine.h engine/CallsignDb.h \
            engine/MapTiles.h engine/TileFetcher.h engine/Aprs.h

@@ -5,6 +5,7 @@
 //           follow), positions preserved across live redraws.
 //
 
+#include "Instance.h"
 #include "NetMapWindow.h"
 #include "Theme.h"
 #include "Geo.h"
@@ -426,7 +427,7 @@ private:
 NetMapWindow::NetMapWindow(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle("Mesh25 — Network map");
+    setWindowTitle(QStringLiteral("Mesh25 — Network map") + (mesh25::instanceName().isEmpty() ? QString() : QStringLiteral("  [") + mesh25::instanceLabel() + QStringLiteral("]")));
     resize(640, 520);
     // A real independent window — NOT a dialog. setWindowFlags() (replace, not
     // setWindowFlag toggle) clears QDialog's dialog window-type, which many WMs
@@ -692,7 +693,7 @@ NetMapWindow::NetMapWindow(QWidget *parent)
     QPushButton *maxBtn = new QPushButton("⛶", this);
     maxBtn->setFixedWidth(30);
     maxBtn->setToolTip("Maximize / restore — forced if the window manager refuses "
-                       "(steps logged to mesh25/window.log)");
+                       "(steps logged to " + QString(mesh25::dataDir()).replace(QDir::homePath(), "~") + "/window.log)");
     connect(maxBtn, &QPushButton::clicked, this, [this]() {
         const QRect scr = screen() ? screen()->availableGeometry() : QRect();
         logWin(QString("⛶ clicked: state=%1 geom=%2x%3 screen=%4x%5")
@@ -725,7 +726,7 @@ NetMapWindow::NetMapWindow(QWidget *parent)
                     QMessageBox::information(this, "Window manager refused",
                         "The window manager ignored the maximize request, so the "
                         "window was resized to fill the screen by force.\n\n"
-                        "The trace is in ~/.local/share/liaisonos/mesh25/window.log "
+                        "The trace is in " + QString(mesh25::dataDir()).replace(QDir::homePath(), "~") + "/window.log "
                         "— send that file back so the real cause gets fixed.");
                 }
             }
@@ -780,7 +781,7 @@ NetMapWindow::NetMapWindow(QWidget *parent)
 // whether the WM answers at all, refuses, or snaps the state back.
 void NetMapWindow::logWin(const QString &line)
 {
-    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString dir = mesh25::dataDir();
     QDir().mkpath(dir);
     QFile f(dir + "/window.log");
     if (f.open(QIODevice::Append | QIODevice::Text)) {
@@ -897,7 +898,7 @@ void NetMapWindow::showEvent(QShowEvent *e)
 
 static QString trailsPath()
 {
-    return QDir::homePath() + "/.local/share/liaisonos/mesh25/trails.json";
+    return mesh25::dataDir() + "/trails.json";
 }
 
 // The station's colour: operator-assigned when set, else a stable palette
@@ -1405,7 +1406,7 @@ void NetMapWindow::applyTheme(bool dark)
 void NetMapWindow::setFixedMode(bool mapMode)
 {
     m_fixedMode = true;
-    setWindowTitle(mapMode ? "Mesh25 — Map" : "Mesh25 — Network graph");
+    setWindowTitle(QString(mapMode ? "Mesh25 — Map" : "Mesh25 — Network graph") + (mesh25::instanceName().isEmpty() ? QString() : QStringLiteral("  [") + mesh25::instanceLabel() + QStringLiteral("]")));
     if (m_mapBtn) {
         // The toggled lambda does the whole mode switch (tool visibility
         // included) and must run at least once AFTER m_fixedMode is set —

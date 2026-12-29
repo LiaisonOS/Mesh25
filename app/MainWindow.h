@@ -160,6 +160,7 @@ private:
                        const QString &origin = QString(), const QString &day = QString(),
                        int seq = 0, qint64 at = 0);
     void appendSystem(const QString &channelKey, const QString &text);
+    QString titleText() const;            // "Mesh25 — <callsign>  [<radio>]": ONE place builds the window title
     // numbered chat: a hole, a line that arrived late, a line given up on
     int  findSeq(const QString &channelKey, const QString &origin, const QString &day,
                  int seq, bool placeholderOnly) const;

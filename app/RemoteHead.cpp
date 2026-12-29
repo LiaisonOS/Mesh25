@@ -20,12 +20,17 @@
 
 RemoteHead::RemoteHead(QObject *parent) : QObject(parent) {}
 
-bool RemoteHead::start(quint16 port)
+bool RemoteHead::start(quint16 port, bool nextFree)
 {
     stop();
     m_server = new QWebSocketServer(QStringLiteral("Mesh25"),
                                     QWebSocketServer::NonSecureMode, this);
-    if (!m_server->listen(QHostAddress::Any, port)) {
+    bool ok = m_server->listen(QHostAddress::Any, port);
+    // Two copies of Mesh25 on one PC: the second one takes the next free port.
+    for (int i = 1; !ok && nextFree && i < 10 && int(port) + i < 65536; ++i) {
+        if (m_server->listen(QHostAddress::Any, quint16(port + i))) { ok = true; port = quint16(port + i); }
+    }
+    if (!ok) {
         m_lastError = m_server->errorString();
         m_server->deleteLater();
         m_server = nullptr;

@@ -1,6 +1,7 @@
 //
 // Mesh25 — KissTnc.cpp
 //
+#include "Instance.h"
 #include "KissTnc.h"
 #include "Ax25.h"
 #include <QTcpSocket>
@@ -26,7 +27,7 @@ static QByteArray toQB(const std::vector<uint8_t> &v)
 // reply to each KISS check, to ~/.local/share/liaisonos/mesh25/kiss.log.
 static void kissLog(const QString &line)
 {
-    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString dir = mesh25::dataDir();
     QDir().mkpath(dir);
     QFile f(dir + "/kiss.log");
     if (f.size() > 512 * 1024) f.remove();                // keep it small

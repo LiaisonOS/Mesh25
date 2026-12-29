@@ -6,6 +6,7 @@
 //          TileFetcher: honest User-Agent, few parallel requests, back off
 //          when the network is gone.
 //
+#include "Instance.h"
 #include "TileFetcher.h"
 
 #include <QDateTime>
@@ -33,7 +34,7 @@ static const char  *kUserAgent = "Mesh25-LiaisonOS/1.2 (+https://liaisonos.com)"
 // when "it does not download" and nobody can see why.
 void TileFetcher::log(const QString &line)
 {
-    static QFile f(QDir::homePath() + "/.local/share/liaisonos/mesh25/tilefetch.log");
+    static QFile f(mesh25::dataDir() + "/tilefetch.log");
     if (!f.isOpen()) {
         QDir().mkpath(QFileInfo(f.fileName()).absolutePath());
         f.open(QIODevice::Append | QIODevice::Text);

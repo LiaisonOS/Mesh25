@@ -34,7 +34,8 @@ public:
 
     explicit RemoteHead(QObject *parent = nullptr);
 
-    bool start(quint16 port);            // listen on all interfaces; false = port busy
+    bool start(quint16 port, bool nextFree = false);   // listen on all interfaces; false = port busy.
+                                         // nextFree: if the port is taken, try the next ones (two copies on one PC)
     void stop();                          // drop every client, stop listening
     bool isListening() const;
     quint16 port() const { return m_port; }

@@ -4,6 +4,7 @@
 // Control-char sentinels use OCTAL escapes (\001, \002): a hex escape like
 // "\x01B" would greedily eat the 'B' as a hex digit. Octal is fixed-length.
 //
+#include "Instance.h"
 #include "MeshEngine.h"
 #include <climits>
 #include "../app/Geo.h"
@@ -356,7 +357,7 @@ bool MeshEngine::isDeafTo(const QString &source)
     if (!m_deafLoaded) {
         m_deafLoaded = true;
         QStringList raw = qEnvironmentVariable("MESH25_DEAF").split(',', Qt::SkipEmptyParts);
-        QFile f(QDir::homePath() + "/.local/share/liaisonos/mesh25/drill-deaf.txt");
+        QFile f(mesh25::dataDir() + "/drill-deaf.txt");
         if (f.open(QIODevice::ReadOnly | QIODevice::Text))
             raw += QString::fromUtf8(f.readAll()).split(QRegularExpression("[\\s,]+"), Qt::SkipEmptyParts);
         for (const QString &c : raw) {
@@ -2039,7 +2040,7 @@ void MeshEngine::clusterRosterOut()
 // ---- parking persistence ---------------------------------------------------
 static QString parkFilePath(const QString &call)
 {
-    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString dir = mesh25::dataDir();
     return dir + "/parked-" + call + ".txt";
 }
 void MeshEngine::loadParked()
@@ -2097,7 +2098,7 @@ void MeshEngine::scheduleParkAnnounce()
 // position, and deleted net-wide with a tombstone.
 static QString objFilePath()
 {
-    return QDir::homePath() + "/.local/share/liaisonos/mesh25/objects.txt";
+    return mesh25::dataDir() + "/objects.txt";
 }
 void MeshEngine::loadObjects()
 {
@@ -2253,7 +2254,7 @@ static int rnd(int lo, int hi) { return lo + (int)QRandomGenerator::global()->bo
 
 static QString seqFilePath(const QString &call)
 {
-    return QDir::homePath() + "/.local/share/liaisonos/mesh25/seq-" + call + ".txt";
+    return mesh25::dataDir() + "/seq-" + call + ".txt";
 }
 
 bool MeshEngine::parseChat(const QString &msg, ChatHdr &h)
@@ -2331,7 +2332,7 @@ void MeshEngine::saveSeq() const
 // cluster band, the cluster itself). Yesterday's state dies with the day.
 static QString streamsFilePath(const QString &call)
 {
-    const QString dir = QDir::homePath() + "/.local/share/liaisonos/mesh25";
+    const QString dir = mesh25::dataDir();
     return dir + "/streams-" + call + ".txt";
 }
 
@@ -2345,7 +2346,7 @@ static QString streamsFilePath(const QString &call)
 static const int STATE_VERSION = 2;
 static QString stateVerFilePath()
 {
-    return QDir::homePath() + "/.local/share/liaisonos/mesh25/statever.txt";
+    return mesh25::dataDir() + "/statever.txt";
 }
 
 void MeshEngine::purgeLegacyState()

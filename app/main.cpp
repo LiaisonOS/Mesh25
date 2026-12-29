@@ -14,6 +14,24 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QFile>
+#include <QDir>
+#include <QDateTime>
+#include <QMessageBox>
+#include <QPushButton>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QLabel>
+#include <QVBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QSaveFile>
+#include <QSet>
+#include <QRegularExpression>
+#include "Instance.h"
+#include <QFileInfo>
+#include <QTimer>
 #include <csignal>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -28,6 +46,286 @@ static void onStopSignal(int)
     (void)!::write(g_sigFd[0], &c, 1);
 }
 
+// First start of a NAMED copy (one copy per radio, one net each).
+// This PC may hold Mesh25 messages, map and settings from before copies had
+// names - they belong to ONE net, and only the operator knows which. Ask;
+// never presume. The answer is remembered (".origin" in the copy's folder),
+// and once a copy has taken the old data over, no other copy is asked.
+static void firstStartOfNamedCopy(const QString &inst)
+{
+    const QString dir = mesh25::dataDir();
+    QDir().mkpath(dir);
+    const QString origin = dir + "/.origin";
+    if (QFile::exists(origin)) return;
+
+    const QString legacy     = mesh25::legacyDataDir();
+    const QString legacyChat = mesh25::legacyChatDir();
+    const QString claimed    = legacy + "/.adopted-by";
+    // The station settings from before (SSID, beacon settings, remote token...).
+    // 3.0 writes them in "liaisonos/"; 2.5.2 wrote "LiaisonOS/" - and the Live
+    // USB restore still puts them there at every boot; before that it was
+    // "Unknown Organization/". The first one found is the old settings file.
+    const QString cfgBase = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    QString oldConf;
+    for (const QString &c : { cfgBase + "/liaisonos/Mesh25.conf", cfgBase + "/LiaisonOS/Mesh25.conf",
+                              cfgBase + "/Unknown Organization/Mesh25.conf" })
+        if (QFile::exists(c)) { oldConf = c; break; }
+    const QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+    auto note = [](const QString &path, const QString &text) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly | QIODevice::Text) && f.write(text.toUtf8()) >= 0;
+    };
+
+    QStringList oldFiles;
+    for (const QString &f : QDir(legacy).entryList(QDir::Files))
+        if (!f.endsWith(".log")) oldFiles << f;
+    const bool haveOld = QFile::exists(legacyChat + "/history.json") || !oldConf.isEmpty() || !oldFiles.isEmpty();
+    if (!haveOld || QFile::exists(claimed)) {
+        note(origin, "new net, started empty " + now + "\n");
+        return;
+    }
+
+    QMessageBox box;
+    box.setIcon(QMessageBox::Question);
+    box.setWindowTitle("Mesh25 — " + mesh25::instanceLabel());
+    box.setText("This computer already has Mesh25 messages, map and station settings "
+                "from before, when it ran a single net.");
+    const QString question =
+        "This copy of Mesh25 runs on:  " + mesh25::instanceLabel() + "\n\n"
+        "Do the existing messages, map and settings belong to THIS net?\n\n"
+        "Yes: they are brought here.\n"
+        "No: this net starts empty, and the question comes back the first time "
+        "Mesh25 starts on another radio.\n"
+        "Ask me later: nothing is decided; Mesh25 starts now and asks again next time.";
+    box.setInformativeText(question);
+    QPushButton *yes   = box.addButton("Yes, they are this net's", QMessageBox::YesRole);
+    QPushButton *no    = box.addButton("No, start this net empty", QMessageBox::NoRole);
+    // Closing the window (Esc, X) is NOT an answer: it used to count as a
+    // permanent "No". It now means "Ask me later".
+    QPushButton *later = box.addButton("Ask me later", QMessageBox::RejectRole);
+    box.setEscapeButton(later);
+    box.setDefaultButton(later);
+    // An unattended station must not stay off the air behind this question:
+    // with no answer in 2 minutes, Mesh25 starts and asks again next time.
+    int left = 120;
+    QTimer countdown;
+    QObject::connect(&countdown, &QTimer::timeout, &box, [&]() {
+        if (--left <= 0) { countdown.stop(); later->click(); return; }
+        box.setInformativeText(question + QString("\n\n(No answer: Mesh25 starts in %1 s and asks again next time.)").arg(left));
+    });
+    countdown.start(1000);
+    box.exec();
+    countdown.stop();
+
+    if (box.clickedButton() == no) {
+        note(origin, "started empty (operator's choice) " + now + "\n");
+        return;
+    }
+    if (box.clickedButton() != yes) return;      // later / closed / no answer: ask again next time
+
+    // Two copies may be asked at the same moment (two radios started together):
+    // only ONE can take the old data. The marker is created exclusively, after
+    // the answer - whoever creates it has it.
+    {
+        QFile claim(claimed);
+        if (!claim.open(QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Text)) {
+            QString who;
+            QFile seen(claimed);
+            if (seen.open(QIODevice::ReadOnly)) who = QString::fromUtf8(seen.readAll()).trimmed();
+            QMessageBox::warning(nullptr, "Mesh25 — " + mesh25::instanceLabel(),
+                "The existing Mesh25 data was just taken over by another copy of Mesh25"
+                + (who.isEmpty() ? QString(".") : " (" + who + ").")
+                + "\n\nThis net starts empty.");
+            note(origin, "started empty: the old data went to another copy " + now + "\n");
+            return;
+        }
+        claim.write((inst + " " + now + " (taking over)\n").toUtf8());
+    }
+
+    int copied = 0;
+    QStringList failed;
+    // A file this copy made meanwhile (it was started once with "Ask me later")
+    // is put aside, never overwritten or lost: the old data takes its place.
+    auto bring = [&copied, &failed, &now](const QString &src, const QString &dst) {
+        if (!QFile::exists(src)) return;
+        if (QFile::exists(dst)) {
+            const QString aside = dst + ".before-takeover-" + QString(now).replace(':', '-');
+            if (!QFile::rename(dst, aside)) { failed << QFileInfo(dst).fileName() + " (could not be put aside)"; return; }
+        }
+        if (QFile::copy(src, dst)) ++copied;
+        else failed << QFileInfo(src).fileName();
+    };
+    bring(legacyChat + "/history.json", dir + "/history.json");
+    for (const QString &f : oldFiles) bring(legacy + "/" + f, dir + "/" + f);
+
+    // The ATAK / TAK identity (certificate authority and server keys) lives in
+    // the application's own data folder, which has the copy's name in it:
+    // without these files every enrolled phone and WinTAK would have to be
+    // given new certificates.
+    {
+        const QString newApp = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        const QString oldApp = QFileInfo(newApp).absolutePath() + "/Mesh25";
+        if (QDir(oldApp).exists() && oldApp != newApp) {
+            QDir().mkpath(newApp);
+            for (const char *n : { "mesh25-ca.crt", "mesh25-ca.key", "tak-server.crt", "tak-server.key",
+                                   "mesh25-truststore.p12", "mesh25-client.p12" })
+                if (QFile::exists(oldApp + "/" + n) && !QFile::exists(newApp + "/" + n)) {
+                    if (QFile::copy(oldApp + "/" + n, newApp + "/" + n)) ++copied;
+                    else failed << QString(n);
+                }
+        }
+    }
+
+    if (!failed.isEmpty()) {
+        // NOT recorded as done: the question comes back, and the old files are
+        // all still where they were.
+        QFile::remove(claimed);
+        QMessageBox::warning(nullptr, "Mesh25 — " + mesh25::instanceLabel(),
+            "The existing data could NOT be brought here completely. These files failed:\n\n  "
+            + failed.join("\n  ")
+            + "\n\nNothing was lost: the old files are untouched. Mesh25 starts now and will "
+              "ask again next time (is the disk full?).");
+        return;
+    }
+
+    if (!oldConf.isEmpty()) {                     // station SSID, window places, map options...
+        QSettings old(oldConf, QSettings::IniFormat);
+        QSettings neu;
+        // "They are this net's": the old values are the ones wanted, also over
+        // defaults this copy wrote if it was started once before the answer.
+        for (const QString &k : old.allKeys()) neu.setValue(k, old.value(k));
+        neu.sync();
+    }
+    note(claimed, inst + " " + now + "\n");
+    note(origin, QString("took over the existing Mesh25 data (%1 file(s)) %2\n").arg(copied).arg(now));
+}
+
+// Mail from before mailboxes went by callsign. The old mailbox is one file with
+// no owner written in it, and an operator may have used more than one callsign:
+// we cannot know whose mail it is. Ask; never presume. The old file is left
+// exactly as it is - its mail is copied into the chosen callsign's mailbox and
+// the answer is remembered beside it.
+static void legacyMailQuestion()
+{
+    const QString dir    = mesh25::legacyChatDir();
+    const QString oldBox = dir + "/mail.json";
+    const QString marker = dir + "/mail.json.assigned-to";
+    if (!QFile::exists(oldBox) || QFile::exists(marker)) return;
+
+    QFile in(oldBox);
+    if (!in.open(QIODevice::ReadOnly)) return;
+    QJsonParseError perr;
+    const QJsonDocument oldDoc = QJsonDocument::fromJson(in.readAll(), &perr);
+    in.close();
+    if (perr.error != QJsonParseError::NoError || !oldDoc.isObject()) {
+        // A damaged file is NOT an empty mailbox: nothing is recorded, so the
+        // mail is offered again once the file is repaired - and it is said.
+        static bool told = false;
+        if (!told) {
+            told = true;
+            QMessageBox::warning(nullptr, "Mesh25",
+                "The old Mesh25 mailbox cannot be read:\n" + oldBox + "\n(" + perr.errorString()
+                + ")\n\nIts mail is not shown. Nothing was changed; Mesh25 will look again next time.");
+        }
+        return;
+    }
+    const QJsonObject old = oldDoc.object();
+    const int nIn = old.value("inbox").toArray().size(), nOut = old.value("sent").toArray().size();
+    auto remember = [&marker](const QString &text) {
+        QFile f(marker);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(text.toUtf8());
+    };
+    if (nIn + nOut == 0) { remember("(empty mailbox - nothing to assign)\n"); return; }
+
+    // The callsigns this operator has: the active one first, then the others.
+    QStringList calls;
+    {
+        QFile uj(QDir::homePath() + "/.config/liaisonos/user.json");
+        if (uj.open(QIODevice::ReadOnly)) {
+            const QJsonObject o = QJsonDocument::fromJson(uj.readAll()).object();
+            auto add = [&calls](QString c) {
+                c = c.section('-', 0, 0).trimmed().toUpper();
+                if (!c.isEmpty() && c != "N0CALL" && !calls.contains(c)) calls << c;
+            };
+            add(o.value("callsign").toString());
+            for (const QJsonValue &v : o.value("callsigns").toArray()) add(v.toString());
+        }
+    }
+
+    QDialog dlg;
+    dlg.setWindowTitle("Mesh25 — whose mail is this?");
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    QLabel *msg = new QLabel(QString(
+        "This computer has Mesh25 mail from before: <b>%1 received, %2 sent</b>.<br><br>"
+        "Mail now belongs to a <b>callsign</b>: the same operator has one mailbox on "
+        "every net. The old mailbox does not say which callsign it was used with.<br><br>"
+        "<b>Which callsign was this mail for?</b>").arg(nIn).arg(nOut), &dlg);
+    msg->setWordWrap(true);
+    msg->setMinimumWidth(460);
+    lay->addWidget(msg);
+    QComboBox *pick = new QComboBox(&dlg);
+    pick->setEditable(true);
+    pick->addItems(calls);
+    pick->setMinimumHeight(34);
+    lay->addWidget(pick);
+    QLabel *note = new QLabel("The old mail is not removed. You can also answer later: "
+                              "Mesh25 will ask again the next time it starts.", &dlg);
+    note->setWordWrap(true);
+    lay->addWidget(note);
+    QDialogButtonBox *bb = new QDialogButtonBox(&dlg);
+    QPushButton *ok    = bb->addButton("It was for this callsign", QDialogButtonBox::AcceptRole);
+    QPushButton *later = bb->addButton("Ask me later", QDialogButtonBox::RejectRole);
+    Q_UNUSED(later);
+    lay->addWidget(bb);
+    QObject::connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    static const QRegularExpression valid("^[A-Z0-9]{3,10}$");
+    auto check = [pick, ok]() {
+        ok->setEnabled(valid.match(pick->currentText().section('-', 0, 0).trimmed().toUpper()).hasMatch());
+    };
+    QObject::connect(pick, &QComboBox::currentTextChanged, &dlg, check);
+    check();
+    if (dlg.exec() != QDialog::Accepted) return;                 // later: ask again next start
+
+    const QString call = pick->currentText().section('-', 0, 0).trimmed().toUpper();
+    if (!valid.match(call).hasMatch()) return;
+
+    // Copy the old mail into that callsign's mailbox (which may already hold
+    // mail): a mail already there is not added twice.
+    const QString box = dir + "/mail-" + call + ".json";
+    QJsonObject now;
+    {
+        QFile f(box);
+        if (f.open(QIODevice::ReadOnly)) now = QJsonDocument::fromJson(f.readAll()).object();
+    }
+    int added = 0;
+    for (const char *folder : { "inbox", "sent" }) {
+        QJsonArray have = now.value(folder).toArray();
+        QSet<QByteArray> seen;
+        for (const QJsonValue &v : have) seen.insert(QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact));
+        for (const QJsonValue &v : old.value(folder).toArray()) {
+            const QByteArray k = QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact);
+            if (seen.contains(k)) continue;
+            seen.insert(k); have.append(v); ++added;
+        }
+        now.insert(folder, have);
+    }
+    QSaveFile out(box);
+    if (!out.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(nullptr, "Mesh25", "The mailbox of " + call + " could not be written:\n"
+                             + out.errorString() + "\n\nNothing was changed. Mesh25 will ask again next time.");
+        return;
+    }
+    out.write(QJsonDocument(now).toJson(QJsonDocument::Compact));
+    if (!out.commit()) {
+        QMessageBox::warning(nullptr, "Mesh25", "The mailbox of " + call + " could not be saved.\n\n"
+                             "Nothing was changed. Mesh25 will ask again next time.");
+        return;
+    }
+    remember(QString("%1  (%2 mail(s) copied, %3)\n").arg(call).arg(added)
+                 .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+}
+
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
@@ -38,7 +336,9 @@ int main(int argc, char *argv[])
     // Bench facility: several instances on ONE PC without sharing settings,
     // token or history (the cluster bench runs four — test/bench-cluster.sh).
     // Field stations never set this; without it nothing changes.
-    const QString inst = qEnvironmentVariable("MESH25_INSTANCE");
+    // (the CLEANED name, the same one the data folder uses: with the raw name
+    // two radios differing only by a symbol shared one history but not settings)
+    const QString inst = mesh25::instanceName();
     if (!inst.isEmpty()) app.setApplicationName("Mesh25-" + inst);
 
     // One-time migration of saved settings (station SSID, window positions,
@@ -49,7 +349,7 @@ int main(int argc, char *argv[])
     // SSID; the old files are left in place and simply never read again.
     {
         QSettings neu;
-        if (neu.allKeys().isEmpty()) {
+        if (inst.isEmpty() && neu.allKeys().isEmpty()) {     // a named copy never takes old settings unasked
             const QString base =
                 QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
             const QStringList oldPaths = {
@@ -85,11 +385,19 @@ int main(int argc, char *argv[])
     if (parser.isSet("ssid")) qputenv("MESH25_SSID", parser.value("ssid").toUtf8());
     if (parser.isSet("max-frame")) qputenv("MESH25_MAX_FRAME", parser.value("max-frame").toUtf8());
 
+    if (!mesh25::instanceName().isEmpty()) firstStartOfNamedCopy(mesh25::instanceName());
+
     const QString kiss = parser.value("kiss");       // empty -> env/default in MainWindow
     const int     baud = parser.value("baud").toInt();
 
     MainWindow w(kiss, baud);
     w.show();
+
+    // "Whose mail is this?" is asked with the station already ON THE AIR: it
+    // used to be asked before the window, the radio link and the engine
+    // existed, so an unattended station sent no beacon and relayed nothing
+    // until someone answered.
+    QTimer::singleShot(1500, &w, []() { legacyMailQuestion(); });
 
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, g_sigFd) == 0) {
         auto *sn = new QSocketNotifier(g_sigFd[1], QSocketNotifier::Read, &app);

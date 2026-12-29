@@ -1,6 +1,7 @@
 //
 // Author : Sylvain Deguire (VA2OPS)
 //
+#include "Instance.h"
 #include "ObjectManagerDialog.h"
 #include "Theme.h"
 
@@ -27,7 +28,7 @@ using namespace mesh25;
 // ─── where the desktop station keeps its library ──────────────────────────────
 QString ObjectManagerDialog::catalogPath()
 {
-    return QDir::homePath() + "/.local/share/liaisonos/mesh25/objects-catalog.json";
+    return mesh25::dataDir() + "/objects-catalog.json";
 }
 
 // ─── one generated icon ────────────────────────────────────────────────────────
