@@ -7,6 +7,9 @@
 //     Mesh25 --kiss /dev/et-kiss --baud 9600      (USB/BT KISS)
 //     Mesh25 --kiss kiss://localhost:8001         (Direwolf TCP)
 //
+#include <QDoubleValidator>
+#include <QLineEdit>
+#include <QLockFile>
 #include <QApplication>
 #include <QCommandLineParser>
 #include "MainWindow.h"
@@ -44,6 +47,172 @@ static void onStopSignal(int)
 {
     const char c = 1;
     (void)!::write(g_sigFd[0], &c, 1);
+}
+
+// ---- which NET is this copy on? ---------------------------------------------
+// The data follows the net, and a net is its frequency. A radio with CAT tells
+// it (the supervisor reads it and passes MESH25_NET). A radio without CAT (an
+// HT) cannot: the operator is asked ONCE per radio, and can change it later in
+// Station > Net frequency.
+static QJsonObject readNets()
+{
+    QFile f(mesh25::netsFilePath());
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.readAll()).object();
+}
+static void writeNets(const QJsonObject &o)
+{
+    QDir().mkpath(QFileInfo(mesh25::netsFilePath()).absolutePath());
+    QSaveFile f(mesh25::netsFilePath());
+    if (!f.open(QIODevice::WriteOnly)) return;
+    f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
+    f.commit();
+}
+
+static QLockFile *g_netLock = nullptr;      // held as long as this copy runs
+
+static void resolveNet(const QString &inst)
+{
+    const QString radio = mesh25::instanceLabel();
+    QString net = mesh25::netName();                  // from the radio (CAT), via the supervisor
+    QJsonObject nets = readNets();
+    if (!net.isEmpty()) {
+        if (nets.value(inst).toString() != net) { nets.insert(inst, net); writeNets(nets); }
+    } else {
+        net = nets.value(inst).toString();
+        if (net.isEmpty()) {
+            QDialog dlg;
+            dlg.setWindowTitle("Mesh25 — " + radio);
+            QVBoxLayout *lay = new QVBoxLayout(&dlg);
+            const QString text =
+                "Mesh25 keeps the messages, the map and the station settings <b>per net</b>, "
+                "and a net is its <b>frequency</b>: the same net worked from another radio "
+                "finds everything again.<br><br>"
+                "This radio (<b>" + radio.toHtmlEscaped() + "</b>) cannot tell its frequency.<br><br>"
+                "<b>Which frequency is it on?</b> (MHz, for example 145.050)";
+            QLabel *msg = new QLabel(text, &dlg);
+            msg->setWordWrap(true); msg->setMinimumWidth(460);
+            lay->addWidget(msg);
+            QLineEdit *freq = new QLineEdit(&dlg);
+            freq->setPlaceholderText("145.050");
+            freq->setMinimumHeight(34);
+            lay->addWidget(freq);
+            QLabel *left = new QLabel(&dlg);
+            lay->addWidget(left);
+            QDialogButtonBox *bb = new QDialogButtonBox(&dlg);
+            QPushButton *ok = bb->addButton("This is its net", QDialogButtonBox::AcceptRole);
+            bb->addButton("Ask me later", QDialogButtonBox::RejectRole);
+            lay->addWidget(bb);
+            QObject::connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+            QObject::connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+            auto khzOf = [freq]() {
+                bool good = false;
+                const double mhz = QString(freq->text()).replace(',', '.').trimmed().toDouble(&good);
+                return (good && mhz >= 1.8 && mhz <= 1300.0) ? QString::number(qRound(mhz * 1000.0)) : QString();
+            };
+            auto check = [ok, khzOf]() { ok->setEnabled(!khzOf().isEmpty()); };
+            QObject::connect(freq, &QLineEdit::textChanged, &dlg, check);
+            check();
+            // An unattended station must not stay off the air behind this question.
+            int secs = 120;
+            QTimer countdown;
+            QObject::connect(&countdown, &QTimer::timeout, &dlg, [&]() {
+                if (--secs <= 0) { countdown.stop(); dlg.reject(); return; }
+                left->setText(QString("(No answer: Mesh25 starts in %1 s with this radio's own data, and asks again next time.)").arg(secs));
+            });
+            QObject::connect(freq, &QLineEdit::textEdited, &dlg, [&]() { countdown.stop(); left->clear(); });
+            countdown.start(1000);
+            if (dlg.exec() == QDialog::Accepted) net = khzOf();
+            countdown.stop();
+            if (!net.isEmpty()) { nets.insert(inst, net); writeNets(nets); }
+        }
+    }
+    if (net.isEmpty()) return;                        // not known: files by radio, as before
+
+    qputenv("MESH25_NET", net.toUtf8());
+    QDir().mkpath(mesh25::dataDir());
+    // One copy per net at a time. Two radios of this computer on the SAME
+    // frequency are two stations talking to each other (a bench): the second
+    // one keeps its own files by radio, so the two are never mixed.
+    g_netLock = new QLockFile(mesh25::dataDir() + "/.in-use.lock");
+    g_netLock->setStaleLockTime(0);
+    if (!g_netLock->tryLock(0)) {
+        delete g_netLock; g_netLock = nullptr;
+        qunsetenv("MESH25_NET");
+        qputenv("MESH25_INSTANCE_LABEL",
+                (radio + " — own data (net " + mesh25::netMhzText(net) + " MHz is open on another radio)").toUtf8());
+        return;
+    }
+    qputenv("MESH25_INSTANCE_LABEL", (radio + " — net " + mesh25::netMhzText(net) + " MHz").toUtf8());
+}
+
+// First start on a NET whose folder is new, from a radio that already had its
+// OWN copy (how 3.0 kept the files): that copy's messages, map, counters and
+// settings are this net's - they are brought here, the originals stay.
+static void bringRadioCopyToNet(const QString &inst)
+{
+    if (mesh25::netName().isEmpty()) return;
+    const QString dir   = mesh25::dataDir();
+    const QString radio = mesh25::radioDataDir(inst);
+    const QString now   = QDateTime::currentDateTime().toString(Qt::ISODate);
+    auto note = [](const QString &path, const QString &text) {
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly | QIODevice::Text) && f.write(text.toUtf8()) >= 0;
+    };
+    const bool radioHasData = QFile::exists(radio + "/.origin") && !QFile::exists(radio + "/.moved-to-net");
+    if (QFile::exists(dir + "/.origin")) {
+        // The net already has its data. If this radio also has data of its own,
+        // it is NOT merged in and NOT lost: said once, with where it is.
+        if (radioHasData && QFile::exists(radio + "/history.json") && !QFile::exists(radio + "/.kept-aside")) {
+            note(radio + "/.kept-aside", "net " + mesh25::netName() + " already had its data " + now + "\n");
+            QMessageBox box(QMessageBox::Information, "Mesh25 — " + mesh25::instanceLabel(),
+                "This net already has its messages, map and settings on this computer: they are used.\n\n"
+                "The data this radio kept on its own before is not mixed in. Nothing is removed; it stays in:\n"
+                + QString(radio).replace(QDir::homePath(), "~"), QMessageBox::Ok);
+            QTimer::singleShot(60000, &box, &QMessageBox::accept);
+            box.exec();
+        }
+        return;
+    }
+    if (!radioHasData) return;                        // nothing of this radio's: the usual first-start question
+
+    int copied = 0;
+    QStringList failed;
+    for (const QString &f : QDir(radio).entryList(QDir::Files | QDir::Hidden)) {
+        if (f.endsWith(".log") || f.endsWith(".lock") || f == ".origin" || f == ".kept-aside") continue;
+        if (QFile::exists(dir + "/" + f)) continue;
+        if (QFile::copy(radio + "/" + f, dir + "/" + f)) ++copied; else failed << f;
+    }
+    {   // ATAK / TAK identity of that copy
+        const QString newApp = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        const QString oldApp = QFileInfo(newApp).absolutePath() + "/Mesh25-" + inst;
+        if (QDir(oldApp).exists() && oldApp != newApp) {
+            QDir().mkpath(newApp);
+            for (const QString &f : QDir(oldApp).entryList(QDir::Files))
+                if (!QFile::exists(newApp + "/" + f)) {
+                    if (QFile::copy(oldApp + "/" + f, newApp + "/" + f)) ++copied; else failed << f;
+                }
+        }
+    }
+    if (!failed.isEmpty()) {
+        QMessageBox::warning(nullptr, "Mesh25 — " + mesh25::instanceLabel(),
+            "This radio's earlier Mesh25 data could NOT be brought to its net completely. These files failed:\n\n  "
+            + failed.join("\n  ")
+            + "\n\nNothing was lost: the files are untouched. Mesh25 starts now and tries again next time (is the disk full?).");
+        return;
+    }
+    {   // station SSID, window places, map options, remote token...
+        const QString cfgBase = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+        const QString oldConf = cfgBase + "/liaisonos/Mesh25-" + inst + ".conf";
+        if (QFile::exists(oldConf)) {
+            QSettings old(oldConf, QSettings::IniFormat);
+            QSettings neu;
+            for (const QString &k : old.allKeys()) neu.setValue(k, old.value(k));
+            neu.sync();
+        }
+    }
+    note(radio + "/.moved-to-net", mesh25::netName() + " " + now + "\n");
+    note(dir + "/.origin", QString("brought from this radio's own copy (%1, %2 file(s)) %3\n").arg(inst).arg(copied).arg(now));
 }
 
 // First start of a NAMED copy (one copy per radio, one net each).
@@ -290,9 +459,27 @@ static void legacyMailQuestion()
     const QString call = pick->currentText().section('-', 0, 0).trimmed().toUpper();
     if (!valid.match(call).hasMatch()) return;
 
+    // Two copies may have asked at the same moment: only ONE assigns the old
+    // mail. The marker is created exclusively, AFTER the answer.
+    {
+        QFile claim(marker);
+        if (!claim.open(QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Text)) return;   // the other copy did it
+        claim.write(QString("%1  (being copied, %2)\n").arg(call, QDateTime::currentDateTime().toString(Qt::ISODate)).toUtf8());
+    }
+    auto giveUp = [&marker]() { QFile::remove(marker); };   // not done: ask again next time
+
     // Copy the old mail into that callsign's mailbox (which may already hold
     // mail): a mail already there is not added twice.
     const QString box = dir + "/mail-" + call + ".json";
+    // The mailbox is written under the SAME lock as the mail window uses.
+    QLockFile boxLock(box + ".lock");
+    boxLock.setStaleLockTime(15000);
+    if (!boxLock.tryLock(5000)) {
+        giveUp();
+        QMessageBox::warning(nullptr, "Mesh25", "The mailbox of " + call + " is in use by another Mesh25 window.\n\n"
+                             "Nothing was changed. Mesh25 will ask again next time.");
+        return;
+    }
     QJsonObject now;
     {
         QFile f(box);
@@ -314,12 +501,14 @@ static void legacyMailQuestion()
     if (!out.open(QIODevice::WriteOnly)) {
         QMessageBox::warning(nullptr, "Mesh25", "The mailbox of " + call + " could not be written:\n"
                              + out.errorString() + "\n\nNothing was changed. Mesh25 will ask again next time.");
+        giveUp();
         return;
     }
     out.write(QJsonDocument(now).toJson(QJsonDocument::Compact));
     if (!out.commit()) {
         QMessageBox::warning(nullptr, "Mesh25", "The mailbox of " + call + " could not be saved.\n\n"
                              "Nothing was changed. Mesh25 will ask again next time.");
+        giveUp();
         return;
     }
     remember(QString("%1  (%2 mail(s) copied, %3)\n").arg(call).arg(added)
@@ -339,7 +528,12 @@ int main(int argc, char *argv[])
     // (the CLEANED name, the same one the data folder uses: with the raw name
     // two radios differing only by a symbol shared one history but not settings)
     const QString inst = mesh25::instanceName();
-    if (!inst.isEmpty()) app.setApplicationName("Mesh25-" + inst);
+    if (!inst.isEmpty()) {
+        resolveNet(inst);                    // may ask the operator (a radio without CAT, once)
+        // Settings follow the files: by net when it is known, else by radio.
+        app.setApplicationName(mesh25::netName().isEmpty() ? "Mesh25-" + inst
+                                                           : "Mesh25-net-" + mesh25::netName());
+    }
 
     // One-time migration of saved settings (station SSID, window positions,
     // map options) into the lowercase "liaisonos" config folder — matching
@@ -385,7 +579,10 @@ int main(int argc, char *argv[])
     if (parser.isSet("ssid")) qputenv("MESH25_SSID", parser.value("ssid").toUtf8());
     if (parser.isSet("max-frame")) qputenv("MESH25_MAX_FRAME", parser.value("max-frame").toUtf8());
 
-    if (!mesh25::instanceName().isEmpty()) firstStartOfNamedCopy(mesh25::instanceName());
+    if (!mesh25::instanceName().isEmpty()) {
+        bringRadioCopyToNet(mesh25::instanceName());
+        firstStartOfNamedCopy(mesh25::instanceName());
+    }
 
     const QString kiss = parser.value("kiss");       // empty -> env/default in MainWindow
     const int     baud = parser.value("baud").toInt();

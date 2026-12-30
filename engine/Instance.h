@@ -46,12 +46,41 @@ inline QString shareRoot() { return QDir::homePath() + "/.local/share/liaisonos"
 inline QString legacyDataDir() { return shareRoot() + "/mesh25"; }
 inline QString legacyChatDir() { return shareRoot() + "/qtchattervox"; }
 
+// The NET this copy works, when it is known: its frequency in kHz ("145050").
+// The messages, map, counters and station settings belong to the NET, not to
+// the radio: the same net worked from another radio finds everything again.
+// Set at start (main.cpp): read from the radio when it has CAT, else told once
+// by the operator. Empty = not known: the copy keeps its files by radio.
+inline QString netName()
+{
+    const QString raw = qEnvironmentVariable("MESH25_NET");
+    QString out;
+    for (const QChar c : raw) if (c.isDigit()) out += c;
+    return out;
+}
+inline QString netMhzText(const QString &khz)
+{
+    return khz.isEmpty() ? QString() : QString::number(khz.toDouble() / 1000.0, 'f', 3);
+}
+
+// The folder of one radio's own copy (how every named copy kept its files before).
+inline QString radioDataDir(const QString &inst) { return shareRoot() + "/mesh25-" + inst; }
+
 // This copy's folder for counters, trails, objects, state and logs.
 inline QString dataDir()
 {
     const QString n = instanceName();
-    return n.isEmpty() ? legacyDataDir() : shareRoot() + "/mesh25-" + n;
+    if (n.isEmpty()) return legacyDataDir();
+    const QString net = netName();
+    return net.isEmpty() ? radioDataDir(n) : shareRoot() + "/mesh25-net-" + net;
 }
+
+// Shared by every copy: the per-day message counters of a station (by its
+// address), so two copies of ONE station never give the same number twice.
+inline QString seqDir() { return shareRoot() + "/mesh25-seq"; }
+
+// What the operator said about each radio without CAT: radio id -> net (kHz).
+inline QString netsFilePath() { return QDir::homePath() + "/.config/liaisonos/mesh25-nets.json"; }
 
 // This copy's folder for the message history.
 inline QString chatDir()

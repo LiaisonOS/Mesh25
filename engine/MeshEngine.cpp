@@ -4,6 +4,7 @@
 // Control-char sentinels use OCTAL escapes (\001, \002): a hex escape like
 // "\x01B" would greedily eat the 'B' as a hex digit. Octal is fixed-length.
 //
+#include <QLockFile>
 #include "Instance.h"
 #include "MeshEngine.h"
 #include <climits>
@@ -2252,9 +2253,31 @@ void MeshEngine::announceOwnObject()
 // frame (signature intact) may resend it.
 static int rnd(int lo, int hi) { return lo + (int)QRandomGenerator::global()->bounded(hi - lo + 1); }
 
+// The counters of a station (its address) are ONE file for every copy of
+// Mesh25 on this computer: the two halves of a cluster are one station, and
+// must never give the same number twice. (Each copy had its own file: the
+// half started later began again at 1.)
 static QString seqFilePath(const QString &call)
 {
+    return mesh25::seqDir() + "/seq-" + call + ".txt";
+}
+static QString oldSeqFilePath(const QString &call)
+{
     return mesh25::dataDir() + "/seq-" + call + ".txt";
+}
+// Read one counter file: today's numbers only (an earlier UTC day = start at 1).
+static void readSeqFile(const QString &path, const QString &today, QMap<QString, int> &into)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+    if (QString::fromUtf8(f.readLine()).trimmed() != today) return;
+    while (!f.atEnd()) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        const int eq = line.lastIndexOf('=');
+        if (eq <= 0) continue;
+        const int n = line.mid(eq + 1).toInt();
+        if (n > into.value(line.left(eq), 0)) into.insert(line.left(eq), n);
+    }
 }
 
 bool MeshEngine::parseChat(const QString &msg, ChatHdr &h)
@@ -2294,9 +2317,22 @@ int MeshEngine::nextSeq(const QString &room)
 {
     const QString day = todayUtc();
     if (day != m_seqDay) { m_seqDay = day; m_seq.clear(); }   // 00:00 UTC: back to 1
+    // Under the lock: what another copy of this station numbered meanwhile is
+    // read first, then the next number is taken and written.
+    QDir().mkpath(mesh25::seqDir());
+    QLockFile lock(seqFilePath(m_addr) + ".lock");
+    lock.setStaleLockTime(10000);
+    const bool locked = lock.tryLock(2000);
+    {
+        QMap<QString, int> disk;
+        readSeqFile(seqFilePath(m_addr), m_seqDay, disk);
+        for (auto it = disk.cbegin(); it != disk.cend(); ++it)
+            if (it.value() > m_seq.value(it.key(), 0)) m_seq.insert(it.key(), it.value());
+    }
     const int n = m_seq.value(room, 0) + 1;
     m_seq.insert(room, n);
     saveSeq();
+    if (locked) lock.unlock();
     return n;
 }
 
@@ -2304,15 +2340,12 @@ void MeshEngine::loadSeq()
 {
     m_seq.clear();
     m_seqDay = todayUtc();
-    QFile f(seqFilePath(m_addr));
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return;
-    const QString day = QString::fromUtf8(f.readLine()).trimmed();
-    if (day != m_seqDay) return;               // saved on an earlier UTC day: start at 1
-    while (!f.atEnd()) {
-        const QString line = QString::fromUtf8(f.readLine()).trimmed();
-        const int eq = line.lastIndexOf('=');
-        if (eq > 0) m_seq.insert(line.left(eq), line.mid(eq + 1).toInt());
-    }
+    // The station's shared file, and the file this copy kept on its own
+    // before: the highest number of each room wins.
+    QMap<QString, int> got;
+    readSeqFile(seqFilePath(m_addr), m_seqDay, got);
+    readSeqFile(oldSeqFilePath(m_addr), m_seqDay, got);
+    for (auto it = got.cbegin(); it != got.cend(); ++it) m_seq.insert(it.key(), it.value());
 }
 
 void MeshEngine::saveSeq() const

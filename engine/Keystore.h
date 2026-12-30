@@ -12,6 +12,7 @@
 // Keyed by BASE callsign (SSID stripped), uppercased — one identity per op.
 //
 #pragma once
+#include <functional>
 #include "Crypto.h"
 #include <string>
 #include <vector>
@@ -73,6 +74,10 @@ private:
 
     static std::string normalize(const std::string &callsign);       // upper + strip SSID
     void loadFrom(const std::string &file);                          // parse a keystore file
+    // Every change goes through here: the file is locked, read again (another
+    // copy of Mesh25 may have written it), the change is applied, the file is
+    // written whole and swapped in. Two running copies no longer undo each other.
+    void change(const std::function<void()> &op);
 };
 
 } // namespace mesh25

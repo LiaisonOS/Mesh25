@@ -6,6 +6,7 @@
 //           Dark/Light palette, font size, custom colours (persisted).
 //
 
+#include <QSaveFile>
 #include "Instance.h"
 #include "MainWindow.h"
 #include "Theme.h"
@@ -416,6 +417,51 @@ void MainWindow::setupMenu()
     QMenu *station = menuBar()->addMenu("&Station");
     connect(station->addAction("SSID (this station)…"), &QAction::triggered,
             this, &MainWindow::setStationSsid);
+    if (!mesh25::instanceName().isEmpty()) {
+        connect(station->addAction("Net frequency (this radio)…"), &QAction::triggered, this, [this] {
+            const QString inst = mesh25::instanceName();
+            QFile in(mesh25::netsFilePath());
+            QJsonObject nets;
+            if (in.open(QIODevice::ReadOnly)) nets = QJsonDocument::fromJson(in.readAll()).object();
+            in.close();
+            const QString cur = nets.value(inst).toString();
+            if (qEnvironmentVariable("MESH25_NET_SOURCE") == QLatin1String("radio")) {
+                QMessageBox::information(this, "Net frequency",
+                    "This radio tells its frequency itself: " + mesh25::netMhzText(cur) + " MHz.\n\n"
+                    "The messages, map and settings are those of that net. To work another net, "
+                    "tune the radio and start Mesh25 again.");
+                return;
+            }
+            bool ok = false;
+            const QString typed = QInputDialog::getText(this, "Net frequency",
+                "Mesh25 keeps messages, map and settings per net, and a net is its frequency.\n"
+                "Frequency this radio is on (MHz) - empty = ask me again at the next start:",
+                QLineEdit::Normal, mesh25::netMhzText(cur), &ok).replace(',', '.').trimmed();
+            if (!ok) return;
+            QString khz;
+            if (!typed.isEmpty()) {
+                bool good = false;
+                const double mhz = typed.toDouble(&good);
+                if (!good || mhz < 1.8 || mhz > 1300.0) {
+                    QMessageBox::warning(this, "Net frequency", "Not a frequency in MHz: " + typed + "\nNothing was changed.");
+                    return;
+                }
+                khz = QString::number(qRound(mhz * 1000.0));
+            }
+            if (khz == cur) return;
+            if (khz.isEmpty()) nets.remove(inst); else nets.insert(inst, khz);
+            QSaveFile out(mesh25::netsFilePath());
+            if (!out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(nets).toJson()) < 0 || !out.commit()) {
+                QMessageBox::warning(this, "Net frequency", "Could not be saved:\n" + out.errorString());
+                return;
+            }
+            QMessageBox::information(this, "Net frequency",
+                (khz.isEmpty() ? QString("Mesh25 will ask for this radio's net at its next start.")
+                               : "This radio is now on net " + mesh25::netMhzText(khz) + " MHz.")
+                + "\n\nIt takes effect the next time Mesh25 starts on this radio: "
+                  "this window keeps the data it has open now.");
+        });
+    }
     connect(station->addAction("📱 Remote access (phone / head)…"), &QAction::triggered,
             this, &MainWindow::openRemoteAccess);
     connect(station->addAction("🗺 ATAK / TAK devices…"), &QAction::triggered,

@@ -1,6 +1,11 @@
 //
 // Mesh25 — Keystore.cpp
 //
+#include <functional>
+#include <cstdio>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include "Keystore.h"
 #include <fstream>
 #include <sstream>
@@ -63,32 +68,68 @@ void Keystore::save() const
 
 bool Keystore::saveToFile(const std::string &file) const
 {
-    std::ofstream f(file, std::ios::trunc);
-    if (!f) return false;
-    f << "# Mesh25 keystore — CALLSIGN PUBHEX PRIVHEX|- TRUST(V|S)\n";
-    for (const auto &kv : m_keys)
-        for (const Entry &e : kv.second)
-            f << kv.first << ' ' << e.publicHex << ' '
-              << (e.privateHex.empty() ? "-" : e.privateHex) << ' '
-              << (e.verified ? 'V' : 'S') << '\n';
-    return (bool) f;
+    // Written beside, then swapped in: never a half-written key file.
+    const std::string tmp = file + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) return false;
+        f << "# Mesh25 keystore — CALLSIGN PUBHEX PRIVHEX|- TRUST(V|S)\n";
+        for (const auto &kv : m_keys)
+            for (const Entry &e : kv.second)
+                f << kv.first << ' ' << e.publicHex << ' '
+                  << (e.privateHex.empty() ? "-" : e.privateHex) << ' '
+                  << (e.verified ? 'V' : 'S') << '\n';
+        f.flush();
+        if (!f) { std::remove(tmp.c_str()); return false; }
+    }
+    if (std::rename(tmp.c_str(), file.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+    return true;
+}
+
+void Keystore::change(const std::function<void()> &op)
+{
+    if (m_path.empty()) { op(); return; }
+    const int fd = ::open((m_path + ".lock").c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd >= 0) ::flock(fd, LOCK_EX);
+    // What is on disk NOW is the truth (every change is saved at once, so this
+    // copy's memory only lacks what another copy wrote since).
+    { std::ifstream probe(m_path); if (probe) loadFrom(m_path); }
+    try {
+        op();
+        save();
+    } catch (...) {
+        if (fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); }
+        throw;
+    }
+    if (fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); }
 }
 
 bool Keystore::importFrom(const std::string &file)
 {
     std::ifstream probe(file);
     if (!probe) return false;                 // can't read the source
+    if (m_path.empty()) { loadFrom(file); return true; }
+    const int fd = ::open((m_path + ".lock").c_str(), O_CREAT | O_RDWR, 0600);
+    if (fd >= 0) ::flock(fd, LOCK_EX);
     loadFrom(file);                           // adopt its contents (identity + peers)
-    if (!m_path.empty()) save();              // persist to our own location
+    const bool ok = saveToFile(m_path);       // persist to our own location
+    if (fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); }
+    if (!ok) throw std::runtime_error("Keystore: cannot write " + m_path);
     return true;
 }
 
 KeyPair Keystore::generateIdentity(const std::string &callsign)
 {
-    KeyPair kp = generateKeyPair();
-    m_keys[normalize(callsign)].push_back({ kp.publicHex, kp.privateHex, true });  // ours = verified
-    m_myPublic = kp.publicHex;
-    if (!m_path.empty()) save();
+    KeyPair kp;
+    change([&]() {
+        // Another copy of Mesh25, started at the same moment, may just have
+        // made the identity: it is taken, never a second one for one callsign.
+        for (const Entry &e : m_keys[normalize(callsign)])
+            if (!e.privateHex.empty()) { kp.publicHex = e.publicHex; kp.privateHex = e.privateHex; m_myPublic = e.publicHex; return; }
+        kp = generateKeyPair();
+        m_keys[normalize(callsign)].push_back({ kp.publicHex, kp.privateHex, true });  // ours = verified
+        m_myPublic = kp.publicHex;
+    });
     return kp;
 }
 
@@ -102,24 +143,32 @@ bool Keystore::hasPrivateKey(const std::string &callsign) const
 
 void Keystore::addPublicKey(const std::string &callsign, const std::string &publicHex, bool verified)
 {
-    auto &v = m_keys[normalize(callsign)];
-    for (Entry &e : v) if (e.publicHex == publicHex) {   // already known
-        if (verified && !e.verified) { e.verified = true; if (!m_path.empty()) save(); }
-        return;
+    {   // nothing to write when it is known already (the common case, at every frame)
+        const auto it = m_keys.find(normalize(callsign));
+        if (it != m_keys.end())
+            for (const Entry &e : it->second)
+                if (e.publicHex == publicHex && (e.verified || !verified)) return;
     }
-    v.push_back({ publicHex, "", verified });
-    if (!m_path.empty()) save();
+    change([&]() {
+        auto &v = m_keys[normalize(callsign)];
+        for (Entry &e : v) if (e.publicHex == publicHex) {   // already known
+            if (verified) e.verified = true;
+            return;
+        }
+        v.push_back({ publicHex, "", verified });
+    });
 }
 
 void Keystore::replacePublicKey(const std::string &callsign, const std::string &publicHex)
 {
-    auto &v = m_keys[normalize(callsign)];
-    // Drop peer (no-private) keys, keep our own identity if this is us, add the new.
-    std::vector<Entry> kept;
-    for (const Entry &e : v) if (!e.privateHex.empty()) kept.push_back(e);
-    kept.push_back({ publicHex, "", false });   // accepted re-key starts as 'seen'
-    v = kept;
-    if (!m_path.empty()) save();
+    change([&]() {
+        auto &v = m_keys[normalize(callsign)];
+        // Drop peer (no-private) keys, keep our own identity if this is us, add the new.
+        std::vector<Entry> kept;
+        for (const Entry &e : v) if (!e.privateHex.empty()) kept.push_back(e);
+        kept.push_back({ publicHex, "", false });   // accepted re-key starts as 'seen'
+        v = kept;
+    });
 }
 
 bool Keystore::hasKey(const std::string &callsign) const
@@ -146,16 +195,16 @@ bool Keystore::isVerified(const std::string &callsign) const
 
 void Keystore::setVerified(const std::string &callsign, bool v)
 {
-    auto it = m_keys.find(normalize(callsign));
-    if (it == m_keys.end()) return;
-    for (Entry &e : it->second) e.verified = v;
-    if (!m_path.empty()) save();
+    change([&]() {
+        auto it = m_keys.find(normalize(callsign));
+        if (it == m_keys.end()) return;
+        for (Entry &e : it->second) e.verified = v;
+    });
 }
 
 void Keystore::removeKey(const std::string &callsign)
 {
-    m_keys.erase(normalize(callsign));
-    if (!m_path.empty()) save();
+    change([&]() { m_keys.erase(normalize(callsign)); });
 }
 
 std::vector<Keystore::KeyInfo> Keystore::listKeys() const
