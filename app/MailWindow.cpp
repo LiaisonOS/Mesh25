@@ -46,7 +46,7 @@ static const int kBodyMax     = 500;
 MailWindow::MailWindow(const QString &myCall, QWidget *parent)
     : QDialog(parent)
     , m_myCall(myCall)
-    , m_net(mesh25::instanceName())
+    , m_net(mesh25::netName().isEmpty() ? mesh25::instanceName() : QStringLiteral("net-") + mesh25::netName())
 {
     setWindowTitle("Mesh25 — Mailbox");
     resize(640, 460);
@@ -552,7 +552,8 @@ void MailWindow::retryTick()
         // Mail with NO owner (sent before copies had names) is nobody's to
         // re-send unless a copy takes it: this one does, and says so in `net`.
         if (m.net.isEmpty() && !m_net.isEmpty()) m.net = m_net;
-        if (m.net != m_net) continue;      // sent on the OTHER net: that copy re-sends it, not this one
+        // (a mail marked with this RADIO's name is from before mail followed the net: still ours)
+        if (m.net != m_net && m.net != mesh25::instanceName()) continue;      // sent on the OTHER net: that copy re-sends it, not this one
         if (now - m.lastAttempt >= (qint64) kRetrySecs * 1000) {
             transmit(m);
             changed = true;

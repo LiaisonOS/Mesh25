@@ -7,6 +7,8 @@
 //     Mesh25 --kiss /dev/et-kiss --baud 9600      (USB/BT KISS)
 //     Mesh25 --kiss kiss://localhost:8001         (Direwolf TCP)
 //
+#include <algorithm>
+#include <QListWidget>
 #include <QDoubleValidator>
 #include <QLineEdit>
 #include <QLockFile>
@@ -76,11 +78,16 @@ static void resolveNet(const QString &inst)
     const QString radio = mesh25::instanceLabel();
     QString net = mesh25::netName();                  // from the radio (CAT), via the supervisor
     QJsonObject nets = readNets();
-    if (!net.isEmpty()) {
-        if (nets.value(inst).toString() != net) { nets.insert(inst, net); writeNets(nets); }
-    } else {
-        net = nets.value(inst).toString();
-        if (net.isEmpty()) {
+    const QString lastNet = nets.value(inst).toString();     // where this radio was last time
+    QJsonObject names = nets.value("_names").toObject();     // net -> the name the operator gave it
+    auto shown = [&names](const QString &k) { return mesh25::netShown(k, names.value(k).toString()); };
+    if (net.isEmpty()) {
+        // A radio without CAT can be on ANY frequency today: its net is
+        // confirmed at EVERY start, not asked once. The last answer is filled
+        // in; with no answer the same net is kept and Mesh25 starts.
+        const QString before = nets.value(inst).toString();
+        net.clear();
+        {
             QDialog dlg;
             dlg.setWindowTitle("Mesh25 — " + radio);
             QVBoxLayout *lay = new QVBoxLayout(&dlg);
@@ -89,19 +96,38 @@ static void resolveNet(const QString &inst)
                 "and a net is its <b>frequency</b>: the same net worked from another radio "
                 "finds everything again.<br><br>"
                 "This radio (<b>" + radio.toHtmlEscaped() + "</b>) cannot tell its frequency.<br><br>"
-                "<b>Which frequency is it on?</b> (MHz, for example 145.050)";
+                + (before.isEmpty()
+                     ? QString("<b>Which frequency is it on?</b> (MHz, for example 145.050)")
+                     : "Last time it was on <b>" + shown(before).toHtmlEscaped() + "</b>.<br>"
+                       "<b>Is it still on that frequency?</b> If not, type the new one.");
             QLabel *msg = new QLabel(text, &dlg);
             msg->setWordWrap(true); msg->setMinimumWidth(460);
             lay->addWidget(msg);
             QLineEdit *freq = new QLineEdit(&dlg);
             freq->setPlaceholderText("145.050");
+            freq->setText(mesh25::netMhzText(before));
+            freq->selectAll();
             freq->setMinimumHeight(34);
             lay->addWidget(freq);
+            // The nets this station already has: pick one to go on in it.
+            QComboBox *pickNet = new QComboBox(&dlg);
+            pickNet->setMinimumHeight(34);
+            pickNet->addItem("Your nets — pick one, or type a frequency above", QString());
+            for (const QString &d : QDir(mesh25::shareRoot()).entryList({ "mesh25-net-*" }, QDir::Dirs, QDir::Time)) {
+                const QString k = d.mid(QString("mesh25-net-").size());
+                if (QFile::exists(mesh25::shareRoot() + "/" + d + "/.origin")) pickNet->addItem(shown(k), k);
+            }
+            if (pickNet->count() > 1) lay->addWidget(pickNet); else pickNet->hide();
+            QObject::connect(pickNet, &QComboBox::activated, &dlg, [pickNet, freq](int i) {
+                const QString k = pickNet->itemData(i).toString();
+                if (!k.isEmpty()) freq->setText(mesh25::netMhzText(k));
+            });
             QLabel *left = new QLabel(&dlg);
             lay->addWidget(left);
             QDialogButtonBox *bb = new QDialogButtonBox(&dlg);
-            QPushButton *ok = bb->addButton("This is its net", QDialogButtonBox::AcceptRole);
-            bb->addButton("Ask me later", QDialogButtonBox::RejectRole);
+            QPushButton *ok = bb->addButton(before.isEmpty() ? "This is its net" : "Yes, this is its net",
+                                            QDialogButtonBox::AcceptRole);
+            if (before.isEmpty()) bb->addButton("Ask me later", QDialogButtonBox::RejectRole);
             lay->addWidget(bb);
             QObject::connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
             QObject::connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -114,20 +140,156 @@ static void resolveNet(const QString &inst)
             QObject::connect(freq, &QLineEdit::textChanged, &dlg, check);
             check();
             // An unattended station must not stay off the air behind this question.
-            int secs = 120;
+            int secs = before.isEmpty() ? 120 : 30;
             QTimer countdown;
             QObject::connect(&countdown, &QTimer::timeout, &dlg, [&]() {
-                if (--secs <= 0) { countdown.stop(); dlg.reject(); return; }
-                left->setText(QString("(No answer: Mesh25 starts in %1 s with this radio's own data, and asks again next time.)").arg(secs));
+                if (--secs <= 0) {
+                    countdown.stop();
+                    if (before.isEmpty()) dlg.reject(); else { freq->setText(mesh25::netMhzText(before)); dlg.accept(); }
+                    return;
+                }
+                left->setText(before.isEmpty()
+                    ? QString("(No answer: Mesh25 starts in %1 s with this radio's own data, and asks again next time.)").arg(secs)
+                    : QString("(No answer: Mesh25 starts in %1 s on %2 MHz, as last time.)").arg(secs).arg(mesh25::netMhzText(before)));
             });
             QObject::connect(freq, &QLineEdit::textEdited, &dlg, [&]() { countdown.stop(); left->clear(); });
             countdown.start(1000);
+            dlg.show(); dlg.raise(); dlg.activateWindow();      // in front, not behind the dashboard
             if (dlg.exec() == QDialog::Accepted) net = khzOf();
+            else if (!before.isEmpty()) net = before;           // window closed: the same net as last time
             countdown.stop();
-            if (!net.isEmpty()) { nets.insert(inst, net); writeNets(nets); }
         }
     }
     if (net.isEmpty()) return;                        // not known: files by radio, as before
+
+    // ---- a frequency never worked before: did the NET move here (QSY)? ------
+    // A conversation is NEVER left behind without the operator saying so. The
+    // net that was worked until now either MOVES here with everything it has
+    // (QSY), or stays where it is and this frequency starts as another net.
+    {
+        auto netDir  = [](const QString &k) { return mesh25::shareRoot() + "/mesh25-net-" + k; };
+        auto confOf  = [](const QString &k) {
+            return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + "/liaisonos/Mesh25-net-" + k + ".conf"; };
+        auto appDir  = [](const QString &k) { return mesh25::shareRoot() + "/Mesh25-net-" + k; };
+        const bool known = QFile::exists(netDir(net) + "/.origin");
+        QString prev;
+        if (!known) {
+            if (!lastNet.isEmpty() && lastNet != net && QFile::exists(netDir(lastNet) + "/.origin")) prev = lastNet;
+            else {                                    // this radio has no net yet: the net worked last on this computer
+                QDateTime newest;
+                for (const QString &d : QDir(mesh25::shareRoot()).entryList({ "mesh25-net-*" }, QDir::Dirs)) {
+                    const QString k = d.mid(QString("mesh25-net-").size());
+                    if (k == net || !QFile::exists(netDir(k) + "/.origin")) continue;
+                    const QDateTime t = QFileInfo(netDir(k) + "/history.json").lastModified();
+                    if (prev.isEmpty() || (t.isValid() && t > newest)) { prev = k; newest = t; }
+                }
+            }
+        }
+        if (!prev.isEmpty()) {
+            // Every net this station already has, the one worked last first.
+            QStringList have;
+            {
+                QList<QPair<QDateTime, QString>> all;
+                for (const QString &d : QDir(mesh25::shareRoot()).entryList({ "mesh25-net-*" }, QDir::Dirs)) {
+                    const QString k = d.mid(QString("mesh25-net-").size());
+                    if (k == net || !QFile::exists(netDir(k) + "/.origin")) continue;
+                    all.append({ QFileInfo(netDir(k) + "/history.json").lastModified(), k });
+                }
+                std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+                have << prev;
+                for (const auto &e : all) if (e.second != prev) have << e.second;
+            }
+            const QString fNew = mesh25::netMhzText(net);
+            QDialog box;
+            box.setWindowTitle("Mesh25 — " + radio);
+            QVBoxLayout *lay = new QVBoxLayout(&box);
+            QLabel *head = new QLabel("This radio is on <b>" + fNew + " MHz</b>, a frequency Mesh25 has not worked before.<br><br>"
+                                      "<b>Which net is this?</b>", &box);
+            head->setWordWrap(true); head->setMinimumWidth(480);
+            lay->addWidget(head);
+            QListWidget *list = new QListWidget(&box);
+            for (const QString &k : have) {
+                auto *it = new QListWidgetItem(shown(k) + "   —   it moved here (QSY): the conversation comes along", list);
+                it->setData(Qt::UserRole, k);
+            }
+            auto *fresh = new QListWidgetItem("A NEW net   —   starts with empty rooms (SSID and settings kept)", list);
+            fresh->setData(Qt::UserRole, QString());
+            list->setCurrentRow(0);
+            list->setMinimumHeight(qMin(260, 44 + 30 * list->count()));
+            lay->addWidget(list);
+            QLabel *why = new QLabel("A net that moves here brings its rooms, messages, map and name; nothing stays on its "
+                                     "old frequency. The other nets are not touched.", &box);
+            why->setWordWrap(true);
+            lay->addWidget(why);
+            QLabel *left = new QLabel(&box);
+            lay->addWidget(left);
+            QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok, &box);
+            lay->addWidget(bb);
+            QObject::connect(bb, &QDialogButtonBox::accepted, &box, &QDialog::accept);
+            QObject::connect(list, &QListWidget::itemDoubleClicked, &box, &QDialog::accept);
+            // Unattended: with no answer the net worked last is taken as MOVED -
+            // a conversation is never left behind by a silence.
+            int secs = 120;
+            QTimer countdown;
+            QObject::connect(&countdown, &QTimer::timeout, &box, [&]() {
+                if (--secs <= 0) { countdown.stop(); list->setCurrentRow(0); box.accept(); return; }
+                left->setText(QString("(No answer in %1 s: taken as a QSY of %2 - its conversation comes along.)").arg(secs).arg(shown(prev)));
+            });
+            QObject::connect(list, &QListWidget::currentRowChanged, &box, [&]() { countdown.stop(); left->clear(); });
+            countdown.start(1000);
+            box.show(); box.raise(); box.activateWindow();
+            box.exec();                                   // closing the window = the first line (QSY of the last net)
+            countdown.stop();
+            const QString picked = list->currentItem() ? list->currentItem()->data(Qt::UserRole).toString() : prev;
+            bool qsy = !picked.isEmpty();
+            const QString settingsFrom = prev;            // a new net takes the SSID and settings of the net worked last
+            if (qsy) prev = picked;
+            const QString fOld = names.value(prev).toString().trimmed().isEmpty()
+                                   ? mesh25::netMhzText(prev)
+                                   : names.value(prev).toString().trimmed() + ", " + mesh25::netMhzText(prev);
+            if (qsy) {
+                // Not while that net is open in another Mesh25 window here.
+                QLockFile busy(netDir(prev) + "/.in-use.lock");
+                busy.setStaleLockTime(0);
+                if (!busy.tryLock(0)) {
+                    QMessageBox::warning(nullptr, "Mesh25 — " + radio,
+                        "The net on " + fOld + " MHz is open in another Mesh25 window on this computer, "
+                        "so it cannot be moved now.\n\n" + fNew + " MHz starts as another net. "
+                        "Nothing was changed on " + fOld + " MHz.");
+                    qsy = false;
+                } else {
+                    busy.unlock();
+                    QFile::remove(netDir(prev) + "/.in-use.lock");
+                    QDir(netDir(net)).rmdir(".");                    // an empty folder left by an earlier start
+                    QStringList failed;
+                    if (!QDir().rename(netDir(prev), netDir(net))) failed << "the messages and map folder";
+                    else {
+                        if (QFile::exists(confOf(prev)) && !QFile::exists(confOf(net))
+                            && !QFile::rename(confOf(prev), confOf(net))) failed << "the settings file";
+                        if (QDir(appDir(prev)).exists() && !QDir(appDir(net)).exists()
+                            && !QDir().rename(appDir(prev), appDir(net))) failed << "the ATAK identity folder";
+                        QFile o(netDir(net) + "/.origin");
+                        if (o.open(QIODevice::Append | QIODevice::Text))
+                            o.write(QString("QSY: moved here from %1 kHz %2\n").arg(prev, QDateTime::currentDateTime().toString(Qt::ISODate)).toUtf8());
+                        for (const QString &k : nets.keys())         // every radio that was on that net follows it
+                            if (nets.value(k).toString() == prev) nets.insert(k, net);
+                        if (names.contains(prev)) {                  // and so does its name
+                            names.insert(net, names.value(prev)); names.remove(prev);
+                            nets.insert("_names", names);
+                        }
+                    }
+                    if (!failed.isEmpty())
+                        QMessageBox::warning(nullptr, "Mesh25 — " + radio,
+                            "The QSY could not be completed: " + failed.join(", ") + " could not be moved.\n\n"
+                            "Nothing was removed. What did not move is still under " + fOld + " MHz.");
+                }
+            }
+            if (!qsy && QFile::exists(confOf(settingsFrom)) && !QFile::exists(confOf(net)))
+                QFile::copy(confOf(settingsFrom), confOf(net));      // a new net: SSID and settings are kept
+        }
+    }
+    if (nets.value(inst).toString() != net) nets.insert(inst, net);
+    writeNets(nets);
 
     qputenv("MESH25_NET", net.toUtf8());
     QDir().mkpath(mesh25::dataDir());
@@ -140,10 +302,11 @@ static void resolveNet(const QString &inst)
         delete g_netLock; g_netLock = nullptr;
         qunsetenv("MESH25_NET");
         qputenv("MESH25_INSTANCE_LABEL",
-                (radio + " — own data (net " + mesh25::netMhzText(net) + " MHz is open on another radio)").toUtf8());
+                (radio + " — own data (net " + shown(net) + " is open on another radio)").toUtf8());
         return;
     }
-    qputenv("MESH25_INSTANCE_LABEL", (radio + " — net " + mesh25::netMhzText(net) + " MHz").toUtf8());
+    qputenv("MESH25_RADIO_LABEL", radio.toUtf8());            // the radio alone (the net name can change)
+    qputenv("MESH25_INSTANCE_LABEL", (radio + " — net " + shown(net)).toUtf8());
 }
 
 // First start on a NET whose folder is new, from a radio that already had its

@@ -417,6 +417,35 @@ void MainWindow::setupMenu()
     QMenu *station = menuBar()->addMenu("&Station");
     connect(station->addAction("SSID (this station)…"), &QAction::triggered,
             this, &MainWindow::setStationSsid);
+    if (!mesh25::netName().isEmpty()) {
+        connect(station->addAction("Net name…"), &QAction::triggered, this, [this] {
+            const QString net = mesh25::netName();
+            QFile in(mesh25::netsFilePath());
+            QJsonObject nets;
+            if (in.open(QIODevice::ReadOnly)) nets = QJsonDocument::fromJson(in.readAll()).object();
+            in.close();
+            QJsonObject names = nets.value("_names").toObject();
+            bool ok = false;
+            const QString typed = QInputDialog::getText(this, "Net name",
+                "A net is known by its frequency (" + mesh25::netMhzText(net) + " MHz).\n"
+                "You can give it a name of your own - empty = the frequency alone.\n"
+                "The name stays with the net, also after a QSY.",
+                QLineEdit::Normal, names.value(net).toString(), &ok).simplified().left(40);
+            if (!ok || typed == names.value(net).toString()) return;
+            if (typed.isEmpty()) names.remove(net); else names.insert(net, typed);
+            nets.insert("_names", names);
+            QSaveFile out(mesh25::netsFilePath());
+            if (!out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(nets).toJson()) < 0 || !out.commit()) {
+                QMessageBox::warning(this, "Net name", "Could not be saved:\n" + out.errorString());
+                return;
+            }
+            // Shown at once in the window title.
+            const QString radio = qEnvironmentVariable("MESH25_RADIO_LABEL");
+            if (!radio.isEmpty())
+                qputenv("MESH25_INSTANCE_LABEL", (radio + " — net " + mesh25::netShown(net, typed)).toUtf8());
+            setWindowTitle(titleText());
+        });
+    }
     if (!mesh25::instanceName().isEmpty()) {
         connect(station->addAction("Net frequency (this radio)…"), &QAction::triggered, this, [this] {
             const QString inst = mesh25::instanceName();

@@ -80,7 +80,17 @@ inline QString dataDir()
 inline QString seqDir() { return shareRoot() + "/mesh25-seq"; }
 
 // What the operator said about each radio without CAT: radio id -> net (kHz).
+// The same file holds, under "_names", the NAME the operator gave to a net
+// (optional): net (kHz) -> name.
 inline QString netsFilePath() { return QDir::homePath() + "/.config/liaisonos/mesh25-nets.json"; }
+
+// How a net is shown: its name when it has one ("Montreal SAR (433.150 MHz)"),
+// else its frequency ("433.150 MHz").
+inline QString netShown(const QString &khz, const QString &name)
+{
+    const QString f = netMhzText(khz) + " MHz";
+    return name.trimmed().isEmpty() ? f : name.trimmed() + " (" + f + ")";
+}
 
 // This copy's folder for the message history.
 inline QString chatDir()
